@@ -754,6 +754,36 @@ eq('QUOTA_LIVE 可读且类型正常',
    isinstance(Z.quota_live().get('left'), (int, type(None))), True)
 eq('一题一次提问 = 一次额度', Z.DEFAULT_CONFIG['ai']['samples'] >= 1, True)
 
+print('\n[32] 判断题：选项顺序随机，字母不能当成对错')
+_j1 = {'type': 'judge', 'stem': 'x', 'key': 'k',
+       'options': [{'letter': 'A', 'label': '错'}, {'letter': 'B', 'label': '对'}]}
+_j2 = {'type': 'judge', 'stem': 'x', 'key': 'k',
+       'options': [{'letter': 'A', 'label': '对'}, {'letter': 'B', 'label': '错'}]}
+
+# A.错 / B.对  —— 回 'A' 就该点"错"，回 'B' 该点"对"
+eq('A.错/B.对 回答 A → 点「错」',
+   [o['label'] for o in Z.targets_for(_j1, 'A')], ['错'])
+eq('A.错/B.对 回答 B → 点「对」',
+   [o['label'] for o in Z.targets_for(_j1, 'B')], ['对'])
+# A.对 / B.错  —— 同样两个字母，落点要反过来
+eq('A.对/B.错 回答 A → 点「对」',
+   [o['label'] for o in Z.targets_for(_j2, 'A')], ['对'])
+eq('A.对/B.错 回答 B → 点「错」',
+   [o['label'] for o in Z.targets_for(_j2, 'B')], ['错'])
+
+# 语义答案与选项顺序无关
+for _q, _name in ((_j1, 'A.错/B.对'), (_j2, 'A.对/B.错')):
+    eq(f'{_name} 回答 T → 点「对」',
+       [o['label'] for o in Z.targets_for(_q, 'T')], ['对'])
+    eq(f'{_name} 回答 F → 点「错」',
+       [o['label'] for o in Z.targets_for(_q, 'F')], ['错'])
+    eq(f'{_name} 回答 对 → 点「对」',
+       [o['label'] for o in Z.targets_for(_q, '对')], ['对'])
+
+# 'F' 既可能是 False 也可能是选项字母 —— 必须按 False 处理
+eq("'F' 当 False 用，不当选项 F", [o['label'] for o in Z.targets_for(_j1, 'F')], ['错'])
+eq('乱答不加映射', Z.targets_for(_j1, '不知道'), [])
+
 print('\n' + '=' * 52)
 print(f'通过 {PASS} / 失败 {FAIL} / 共 {PASS + FAIL}')
 print('=' * 52)

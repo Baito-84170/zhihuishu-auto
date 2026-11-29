@@ -57,7 +57,10 @@
     "_target_pct": "满分线。颜色只分档（绿=80~100），真正的判据是这个百分比",
     "max_attempts": 3,
     "_max_attempts": "同一知识点交完卷不满分就当场重做，最多几次",
-    "_max_passes": "最多跑几遍（通常 1 就够，当场重做已经解决问题）"
+    "_max_passes": "最多跑几遍（通常 1 就够，当场重做已经解决问题）",
+    "dump_result": true,
+    "_dump_result": "提交后把结果页整页文字存到 result_page.txt（先存 5 次，别越攒越大）",
+    "dump_limit": 5
   },
   "smooth_move": true
 }

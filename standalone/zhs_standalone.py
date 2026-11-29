@@ -1156,9 +1156,14 @@ def build_prompt(q, reasoning=False):
 
     opts = '\n'.join(f"{o['letter']}. {o['label']}" for o in q['options'])
     rule = {
-        'multi': ('这是多选题，正确选项通常是 2~4 个，**一般不是全部**。\n'
-                  '不要因为拿不准就把每个选项都选上 —— 全选几乎总是错的。\n'
-                  '输出所有正确选项的字母，连写、不要空格逗号（例如 ABC）。'),
+        # 以前这里写的是"全选几乎总是错的"。查了 916 条作答记录发现不成立：
+        # 这门课「包括/哪些」这类题，四个选项往往都属于要点（实测全选占 12%，
+        # 抽出来的题干看下来基本都是真全选）。那条规则会压着模型少选。
+        'multi': ('这是多选题。正确选项可能只有 2 个，也可能**全部都是**。\n'
+                  '遇到「包括」「哪些」「体现在」这类题，如果每个选项都属于题干范围，'
+                  '就该全选 —— 不要因为"全选看起来可疑"而故意漏掉一个。\n'
+                  '但也不要无脑全选：逐项核对，有一项明显不属于题干范围就排除它。\n'
+                  '输出所有正确选项的字母，连写、不要空格逗号（例如 ABD）。'),
         # 判断题按语义答，不按字母答 —— 选项顺序可能是 A.对/B.错，也可能反过来
         'judge': ('这是判断题。若题干说法**正确**，输出 T；若说法**错误**，输出 F。\n'
                   '注意：不要输出选项字母，因为选项顺序不固定（A 可能是「对」也可能是「错」）。'),
@@ -1408,8 +1413,22 @@ def targets_for(q, ans):
     a = str(ans).strip()
     if q['type'] == 'judge':
         up = a.upper()
-        T = ['T', 'TRUE', '正确', '对', '√', 'A', '是', 'Y']
-        F = ['F', 'FALSE', '错误', '错', '×', 'B', '否', 'N']
+
+        # 先认字母。判断题的 A/B 顺序是**随机**的 ——
+        # 实测同一门课里既有 "A. 错 / B. 对"，也有 "A. 对 / B. 错"。
+        # 以前把 'A' 硬当成"对"、'B' 硬当成"错"，模型一旦回字母就整体答反；
+        # 日志里抓到的实例：选项 ['A. 错','B. 对']、答案 'A' —— 点成了"对"。
+        bare = re.sub(r'[^A-Za-z]', '', a).upper()
+        if (bare not in ('T', 'F') and 1 <= len(bare) <= 2
+                and all(ch in 'ABCDEFGH' for ch in bare)):
+            hits = [o for o in q['options'] if o['letter'] in bare]
+            if hits:
+                return hits
+
+        # 再按语义（T/F/对/错/√/×）。
+        # 这里**不能**放 'A'/'B' —— 那正是上面那个 bug 的来源。
+        T = ['T', 'TRUE', '正确', '对', '√', '是', 'Y', 'YES']
+        F = ['F', 'FALSE', '错误', '错', '×', '否', 'N', 'NO']
         want_t, want_f = up in T, up in F
         if not want_t and not want_f:
             return []
@@ -2557,6 +2576,14 @@ def solve_mastery_exam(reader, clicker, solver, cfg, should_stop=None, log=print
     if not submit_quiz(reader, clicker, log=log, should_stop=stop):
         return 'no_submit', total
     sleep_interruptible(m.get('wait_back', 2.5), stop)
+
+    # 提交后那一页可能是"得分明细 / 答案解析"，里面也许直接写着正确答案。
+    # 抓下来存一份 —— 有这个就能把重做从"再猜一次"变成"照着抄"。
+    if m.get('dump_result', True) and _DUMP_COUNT['n'] < int(m.get('dump_limit', 5) or 5):
+        if dump_page_text(reader, '提交后结果页', os.path.join(app_dir(), 'result_page.txt')):
+            _DUMP_COUNT['n'] += 1
+            log(f'    📄 结果页已存到 result_page.txt（第 {_DUMP_COUNT["n"]} 次）')
+
     return 'submitted', total
 
 
@@ -2845,6 +2872,44 @@ def scroll_to_tile(reader, name, px_per_notch=None, want_y=None, rounds=8):
         tiles = read_mastery_grid(reader)
         me = next((t for t in tiles if t['name'] == name), None)
     return me
+
+
+def dump_page_text(reader, tag, path):
+    """
+    把当前页面的所有文字追加到一个文件里。
+
+    用途：提交之后那一页（结果页/解析页）可能写着正确答案和得分明细 ——
+    那是把正确率从"猜"变成"抄"的关键。先把它整页抓下来看有什么。
+    """
+    try:
+        items = []
+        try:
+            items.extend(reader.read())
+        except Exception:
+            pass
+        try:
+            items.extend(reader.read_window())
+        except Exception:
+            pass
+        seen, lines = set(), []
+        for it in items:
+            t = (it.get('text') or '').strip()
+            if not t or t in seen:
+                continue
+            seen.add(t)
+            lines.append(t)
+        if not lines:
+            return False
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write(f'\n\n===== {tag}  {time.strftime("%Y-%m-%d %H:%M:%S")} =====\n')
+            for ln in lines:
+                f.write(ln + '\n')
+        return True
+    except Exception:
+        return False
+
+
+_DUMP_COUNT = {'n': 0}
 
 
 def read_result_pct(reader):
