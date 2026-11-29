@@ -719,6 +719,41 @@ eq('self 模式用自己的 key', Z.ai_endpoint(_c3)[1], 'sk-x')
 eq('self 模式不走额度接口', Z.quota_url(_c3), 'https://api.deepseek.com/v1/quota')
 eq('两种模式都不该把 key 打进包里', Z.DEFAULT_CONFIG['ai']['relay_code'], '')
 
+print('\n[31] 额度提示：开跑前拦一道、用完立刻停')
+_saved_fq = Z.fetch_quota
+_quiet = (lambda *a, **k: None)
+
+Z.fetch_quota = lambda cfg, timeout=6: None
+eq('查不到额度也不拦（可能只是网络抖）',
+   Z.preflight_quota({'ai': {'mode': 'author'}}, log=_quiet), True)
+
+Z.fetch_quota = lambda cfg, timeout=6: {'left': 0, 'total': 300}
+eq('额度 0 次直接拦下',
+   Z.preflight_quota({'ai': {'mode': 'author'}}, log=_quiet), False)
+
+Z.fetch_quota = lambda cfg, timeout=6: {'left': 12, 'total': 300}
+eq('不够一个知识点也放行（只警告）',
+   Z.preflight_quota({'ai': {'mode': 'author'}}, log=_quiet), True)
+
+_calls = {'n': 0}
+
+
+def _count_fq(cfg, timeout=6):
+    _calls['n'] += 1
+    return {'left': 100, 'total': 300}
+
+
+Z.fetch_quota = _count_fq
+eq('self 模式完全不查额度',
+   Z.preflight_quota({'ai': {'mode': 'self'}}, log=_quiet), True)
+eq('  （确实没发请求）', _calls['n'], 0)
+
+Z.fetch_quota = _saved_fq
+eq('实时余额接口在', hasattr(Z, 'quota_live'), True)
+eq('QUOTA_LIVE 可读且类型正常',
+   isinstance(Z.quota_live().get('left'), (int, type(None))), True)
+eq('一题一次提问 = 一次额度', Z.DEFAULT_CONFIG['ai']['samples'] >= 1, True)
+
 print('\n' + '=' * 52)
 print(f'通过 {PASS} / 失败 {FAIL} / 共 {PASS + FAIL}')
 print('=' * 52)

@@ -256,6 +256,49 @@ def fetch_quota(cfg, timeout=6):
         return None
 
 
+# 最近一次中转返回的剩余次数（响应头 X-Quota-Left）。
+# 界面拿它实时显示，不用额外再发一次查询请求。
+QUOTA_LIVE = {'left': None, 'total': None}
+
+
+def quota_live():
+    return dict(QUOTA_LIVE)
+
+
+def preflight_quota(cfg, log=print):
+    """
+    开跑前看一眼额度，返回 False 表示不该开跑。
+
+    只有作者模式有这一步：用自己 key 的人没有"额度"概念
+    （余额不足是他自己的账单，我们不拦，也不该拦）。
+    """
+    if (cfg.get('ai') or {}).get('mode') != 'author':
+        return True
+
+    q = fetch_quota(cfg)
+    if q is None:
+        log('⚠ 查不到额度（中转没连上？）—— 继续，但中途可能报错')
+        return True
+
+    left = q.get('left')
+    QUOTA_LIVE.update({'left': left, 'total': q.get('total')})
+    if left == 0:
+        log('⛔ 这个码的额度已经用完了（0 次）—— 先别跑')
+        log('   买新码，或点底栏「重新配置 AI」换成自己的 key')
+        return False
+
+    samples = max(1, int((cfg.get('ai') or {}).get('samples', 1) or 1))
+    per_point = 5 * samples          # 一个知识点大约 5 题 × 采样次数
+    if left is not None and left < per_point:
+        log(f'⚠ 额度只剩 {left} 次，不够做完一个知识点（约需 {per_point} 次）')
+    elif left is not None and left < 100:
+        log(f'⚠ 额度只剩 {left} 次，大概还能做 {left // per_point} 个知识点')
+    else:
+        log(f'💰 额度剩余 {left} / {q.get("total")} 次'
+            f'（约 {left // per_point if per_point else "?"} 个知识点）')
+    return True
+
+
 # ══════════════════════════════════════════════════════════════════
 #  文本归一化（与浏览器版完全一致）
 # ══════════════════════════════════════════════════════════════════
@@ -1200,6 +1243,9 @@ class Solver:
         self.bank = {}
         self.cache = {}
         self.stats = {'bank': 0, 'ai': 0, 'miss': 0, 'unmap': 0}
+        # 中转返回 402 时置 True —— 上层看到就整个停手，
+        # 否则会把剩下几十个方框全空跑一遍，每个都报一次"额度用完"。
+        self.quota_exhausted = False
         path = resolve_side_file(cfg.get('bank_path'), 'bank.json')
         if path and os.path.exists(path):
             try:
@@ -1276,6 +1322,13 @@ class Solver:
         )
         try:
             with urllib.request.urlopen(req, timeout=ai.get('timeout', 25)) as r:
+                # 中转会把扣减后的剩余次数放在响应头里，顺手记下来
+                live = r.headers.get('X-Quota-Left')
+                if live is not None:
+                    try:
+                        QUOTA_LIVE['left'] = int(live)
+                    except Exception:
+                        pass
                 j = json.loads(r.read().decode('utf-8'))
             content = j['choices'][0]['message']['content']
             self.last_raw = content
@@ -1286,6 +1339,7 @@ class Solver:
                 self.log('    ⛔ 额度用完了 —— 这个码的次数已经花完')
                 self.log('       买新码，或者在向导里改成"用我自己的 key"')
                 self.quota_exhausted = True
+                QUOTA_LIVE['left'] = 0
             elif e.code == 401:
                 self.log(f'    ⛔ 额度码无效（401）：检查有没有抄错')
             elif e.code == 503:
@@ -1654,6 +1708,9 @@ def run_loop(cfg, once=False, should_stop=None, log=print):
 
     log(f'✅ 已连接 | 题库 {len(solver.bank)} 条 | AI {"开" if cfg["ai"]["enabled"] else "关"} '
         f'| {"干跑" if cfg["dry_run"] else "实点"}')
+
+    if not preflight_quota(cfg, log=log):
+        return empty
 
     # 安全闸：页面里必须有作业/考试的特征文本，否则不点。
     # 理由是识别器是启发式的 —— 换到聊天窗口、文档页上它照样能"认出"几道题，
@@ -2232,6 +2289,11 @@ def answer_page(reader, clicker, solver, cfg, qs, should_stop=None, log=print):
     for i, q in enumerate(qs, 1):
         if stop():
             log('⏹ 已停止')
+            stopped = True
+            break
+
+        if getattr(solver, 'quota_exhausted', False):
+            log('⛔ 额度用完，不再往下问了')
             stopped = True
             break
 
@@ -2887,6 +2949,10 @@ def run_mastery_loop(cfg, should_stop=None, log=print, limit=None):
     solver = Solver(cfg, log=log)
     clicker = Clicker(cfg)
 
+    # 开跑前先看额度 —— 0 次就别浪费时间去滚页面了
+    if not preflight_quota(cfg, log=log):
+        return stats
+
     if not looks_like_mastery(reader.read()):
         # 上次可能就停在某个知识点的小测页上（提交完没退出去就关了窗口）。
         # 这时候不该直接报错让人手动处理 —— 先自己试着退回来。
@@ -3111,6 +3177,13 @@ def run_mastery_loop(cfg, should_stop=None, log=print, limit=None):
                     stats['captcha'] += 1
                 if status == 'stopped':
                     stats['stopped'] = True
+
+                # 额度用完 → 整个模式停手，别把剩下几十个方框白跑一遍
+                if getattr(solver, 'quota_exhausted', False):
+                    log('⛔ 额度用完了，整个模式停手')
+                    stats['stopped'] = True
+                    halt = True
+                    break
 
                 # 交完卷**先就地读结果页**上的掌握度 —— 这一步最省事，
                 # 省掉"退回去 + 再滚过来 + 再悬浮"三个动作。

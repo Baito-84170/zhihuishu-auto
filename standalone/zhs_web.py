@@ -142,11 +142,8 @@ class Console:
                 'done': self._mastery_done_count(),
             },
             'samples': int((self.cfg.get('ai') or {}).get('samples') or 1),
-            'quota': ({
-                'left': (self.quota or {}).get('left'),
-                'total': (self.quota or {}).get('total'),
-                'used': (self.quota or {}).get('used'),
-            } if (self.cfg.get('ai') or {}).get('mode') == 'author' else None),
+            'quota': (self._quota_view()
+                      if (self.cfg.get('ai') or {}).get('mode') == 'author' else None),
             'setup': {
                 'needed': core.needs_ai_setup(self.cfg),
                 'mode': (self.cfg.get('ai') or {}).get('mode') or '',
@@ -159,6 +156,23 @@ class Console:
             'lines': lines,
             'cursor': cursor,
         }
+
+    def _quota_view(self):
+        """
+        界面上的额度显示。
+
+        优先用响应头里带回的实时值（core.QUOTA_LIVE）—— 每答一题就会更新，
+        不用额外再发查询请求；拿不到才退回上次查到的快照。
+        """
+        base = self.quota or {}
+        live = core.quota_live()
+        left = live.get('left')
+        if left is None:
+            left = base.get('left')
+        total = base.get('total')
+        if total is None:
+            total = live.get('total')
+        return {'left': left, 'total': total, 'used': base.get('used')}
 
     def clear(self):
         with self._lock:
