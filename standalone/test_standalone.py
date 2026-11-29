@@ -1,0 +1,725 @@
+# -*- coding: utf-8 -*-
+"""
+独立版逻辑测试：把扁平文本按坐标重建成题目，再算出要点的选项
+运行: python test_standalone.py
+"""
+import sys
+sys.stdout.reconfigure(encoding='utf-8')
+
+from zhs_standalone import (group_questions, targets_for, parse_answer, norm,
+                            build_prompt, vote_winner, in_dead_zone)
+
+PASS = FAIL = 0
+
+
+def eq(name, got, want):
+    global PASS, FAIL
+    if got == want:
+        PASS += 1
+        print(f'  \033[32m✓\033[0m {name}')
+    else:
+        FAIL += 1
+        print(f'  \033[31m✗\033[0m {name}\n      期望 {want}\n      实际 {got}')
+
+
+def mk(text, x, y, w=300, h=22):
+    return {'text': text, 'cls': 'TextControl', 'x': x, 'y': y, 'w': w, 'h': h,
+            'cx': x + w // 2, 'cy': y + h // 2}
+
+
+# ══════════════════════════════════════════════════════════════
+print('\n[1] 单选题识别')
+items = [
+    mk('第1部分 总题数:10', 300, 200),
+    mk('1.【单选题】（2分）', 300, 240),
+    mk('习近平总书记指出，总体国家安全观的根本是（  ）', 300, 262, w=600),
+    mk('A. 人民安全', 320, 320),
+    mk('B. 政治安全', 320, 346),
+    mk('C. 经济安全', 320, 372),
+    mk('D. 军事安全', 320, 398),
+]
+qs = group_questions(items)
+eq('识别题数', len(qs), 1)
+if qs:
+    q = qs[0]
+    eq('题型=single', q['type'], 'single')
+    eq('选项数=4', len(q['options']), 4)
+    eq('选项字母顺序', [o['letter'] for o in q['options']], ['A', 'B', 'C', 'D'])
+    eq('题干含关键内容', '总体国家安全观' in q['stem'], True)
+    eq('题干未混入选项', '人民安全' in q['stem'], False)
+    eq('题干去掉了题号', q['stem'].startswith('1.'), False)
+
+# ══════════════════════════════════════════════════════════════
+print('\n[2] 多选题识别')
+items = [
+    mk('2.【多选题】（3分）', 300, 240),
+    mk('总体国家安全观涵盖的领域包括', 300, 262, w=600),
+    mk('A. 政治安全', 320, 320),
+    mk('B. 军事安全', 320, 346),
+    mk('C. 经济安全', 320, 372),
+    mk('D. 文化安全', 320, 398),
+]
+qs = group_questions(items)
+eq('识别题数', len(qs), 1)
+if qs:
+    eq('题型=multi', qs[0]['type'], 'multi')
+
+# ══════════════════════════════════════════════════════════════
+print('\n[3] 判断题识别（正确/错误 两选项）')
+items = [
+    mk('3.【判断题】（2分）', 300, 240),
+    mk('国家安全只包括军事安全', 300, 262, w=600),
+    mk('A. 正确', 320, 320),
+    mk('B. 错误', 320, 346),
+]
+qs = group_questions(items)
+eq('识别题数', len(qs), 1)
+if qs:
+    eq('题型=judge', qs[0]['type'], 'judge')
+
+# ══════════════════════════════════════════════════════════════
+print('\n[4] 同屏多题不能串')
+items = [
+    mk('1.【单选题】（2分）', 300, 200),
+    mk('第一题题干内容是什么', 300, 222, w=600),
+    mk('A. 甲', 320, 280), mk('B. 乙', 320, 306),
+    mk('C. 丙', 320, 332), mk('D. 丁', 320, 358),
+    mk('2.【单选题】（2分）', 300, 440),
+    mk('第二题题干内容是什么', 300, 462, w=600),
+    mk('A. 戊', 320, 520), mk('B. 己', 320, 546),
+    mk('C. 庚', 320, 572), mk('D. 辛', 320, 598),
+]
+qs = group_questions(items)
+eq('识别到 2 题', len(qs), 2)
+if len(qs) == 2:
+    eq('第1题选项是甲乙丙丁', [o['label'] for o in qs[0]['options']], ['甲', '乙', '丙', '丁'])
+    eq('第2题选项是戊己庚辛', [o['label'] for o in qs[1]['options']], ['戊', '己', '庚', '辛'])
+    eq('第2题题干未混入第1题', '第二题' in qs[1]['stem'] and '第一题' not in qs[1]['stem'], True)
+
+# ══════════════════════════════════════════════════════════════
+print('\n[5] 题干跨行（UIA 把题干拆成两段）')
+items = [
+    mk('习近平强调，', 300, 222, w=200),
+    mk('要坚持以人民安全为宗旨', 300, 246, w=600),
+    mk('A. 人民安全', 320, 304), mk('B. 政治安全', 320, 330),
+]
+qs = group_questions(items)
+eq('识别题数', len(qs), 1)
+if qs:
+    eq('跨行题干已合并', '习近平强调' in qs[0]['stem'] or '人民安全为宗旨' in qs[0]['stem'], True)
+
+# ══════════════════════════════════════════════════════════════
+print('\n[6] 答案 → 选项映射')
+def q_of(opts, qtype='single'):
+    return {'type': qtype, 'options': [{'letter': l, 'label': t, 'cx': 0, 'cy': 0} for l, t in opts]}
+
+single4 = q_of([('A', '人民安全'), ('B', '政治安全'), ('C', '经济安全'), ('D', '军事安全')])
+eq('单选 A', [o['letter'] for o in targets_for(single4, 'A')], ['A'])
+eq('单选 答案：C', [o['letter'] for o in targets_for(single4, '答案：C')], ['C'])
+
+multi4 = q_of([('A', '政治安全'), ('B', '军事安全'), ('C', '经济安全'), ('D', '文化安全')], 'multi')
+eq('多选 ABC', [o['letter'] for o in targets_for(multi4, 'ABC')], ['A', 'B', 'C'])
+eq('多选 乱序 CA', [o['letter'] for o in targets_for(multi4, 'CA')], ['A', 'C'])
+
+judge = q_of([('A', '正确'), ('B', '错误')], 'judge')
+eq('判断 T→A', [o['letter'] for o in targets_for(judge, 'T')], ['A'])
+eq('判断 F→B', [o['letter'] for o in targets_for(judge, 'F')], ['B'])
+eq('判断 正确→A', [o['letter'] for o in targets_for(judge, '正确')], ['A'])
+eq('判断 错误→B', [o['letter'] for o in targets_for(judge, '错误')], ['B'])
+
+# ══════════════════════════════════════════════════════════════
+print('\n[7] 归一化')
+eq('去题号', norm('1. 国家安全'), norm('国家安全'))
+eq('去标点', norm('国家安全，包括。'), norm('国家安全包括'))
+eq('大小写', norm('ABC'), norm('abc'))
+
+# ══════════════════════════════════════════════════════════════
+print('\n[8] 空数据不崩')
+eq('空列表', group_questions([]), [])
+eq('只有题干没选项', group_questions([mk('这是一道没有选项的题干', 300, 200, w=400)]), [])
+eq('只有选项没题干', group_questions([mk('A. 甲', 320, 280), mk('B. 乙', 320, 306)]), [])
+
+# ══════════════════════════════════════════════════════════════
+print('\n[9] 智慧树真实结构：字母和内容被 UIA 拆成两个节点')
+# 实测自用户作业页：A. @(712,547)，内容在右侧单独节点，行距 50px
+items = [
+    mk('1.【单选题】（2分）', 300, 470),
+    mk('（ ）习近平总书记首次提出总体国家安全观。', 300, 500, w=560),
+    mk('A.', 712, 547, w=18, h=24),
+    mk('2016年', 740, 547, w=62, h=24),
+    mk('B.', 712, 597, w=18, h=24),
+    mk('2014年', 740, 597, w=62, h=24),
+    mk('C.', 712, 647, w=18, h=24),
+    mk('2017年', 740, 647, w=62, h=24),
+    mk('D.', 712, 697, w=18, h=24),
+    mk('2015年', 740, 697, w=62, h=24),
+]
+qs = group_questions(items)
+eq('识别题数', len(qs), 1)
+if qs:
+    q = qs[0]
+    eq('题型=single', q['type'], 'single')
+    eq('选项数=4', len(q['options']), 4)
+    eq('label 已合并（不是空）', [o['label'] for o in q['options']],
+       ['2016年', '2014年', '2017年', '2015年'])
+    eq('题干正确', '习近平总书记首次提出' in q['stem'], True)
+    eq('题干没混进题号', q['stem'].startswith('1.'), False)
+    # 点击坐标应落在内容文字上，而不是字母上
+    eq('点击点在内容上 x>730', all(o['cx'] > 730 for o in q['options']), True)
+    # 答案能正确映射
+    eq('答案 B 映射到 2014年',
+       [o['label'] for o in targets_for(q, 'B')], ['2014年'])
+
+print('\n[10] 混合情况：有的选项完整、有的被拆开')
+items = [
+    mk('题干内容在这里足够长了吧', 300, 400, w=400),
+    mk('A. 完整选项一', 712, 447),
+    mk('B.', 712, 497, w=18),
+    mk('另一个内容', 740, 497, w=80),
+    mk('C. 完整选项三', 712, 547),
+]
+qs = group_questions(items)
+eq('识别到 1 题', len(qs), 1)
+if qs:
+    eq('选项数=3', len(qs[0]['options']), 3)
+
+# ══════════════════════════════════════════════════════════════
+print('\n[11] AI 推理模式：提示词与解析')
+from zhs_standalone import build_prompt, parse_answer, vote_winner
+
+q_sample = {
+    'stem': '习近平总书记首次提出总体国家安全观是在',
+    'type': 'single',
+    'options': [
+        {'letter': 'A', 'label': '2016年4月15日'},
+        {'letter': 'B', 'label': '2014年4月15日'},
+    ],
+}
+p_reason = build_prompt(q_sample, reasoning=True)
+p_plain = build_prompt(q_sample, reasoning=False)
+eq('推理模式要求输出 ANSWER 行', 'ANSWER:' in p_reason, True)
+eq('推理模式含排除法提示', '偷换概念' in p_reason or '限定词' in p_reason, True)
+eq('普通模式不含 ANSWER', 'ANSWER:' in p_plain, False)
+eq('普通模式要求只输出字母', '只输出答案字母' in p_plain, True)
+
+eq('解析 ANSWER: B', parse_answer('题干考的是2014年。\n\nANSWER: B'), 'B')
+eq('解析 **ANSWER: C**', parse_answer('**ANSWER: C**'), 'C')
+eq('解析全角冒号 ANSWER：D', parse_answer('ANSWER：D'), 'D')
+eq('解析 ANSWER: UNKNOWN → 空', parse_answer('无法确定\nANSWER: UNKNOWN'), '')
+eq('纯字母仍可解析', parse_answer('B'), 'B')
+eq('中文判断词仍可解析', parse_answer('正确'), 'T')
+eq('空输入', parse_answer(''), '')
+
+print('\n[12] 自洽采样投票')
+eq('三票一致', vote_winner({'B': 3}, ['B']), 'B')
+eq('两票胜出', vote_winner({'B': 2, 'C': 1}, ['B', 'C']), 'B')
+eq('平票取先出现', vote_winner({'B': 1, 'C': 1}, ['B', 'C']), 'B')
+eq('平票取先出现(反序)', vote_winner({'C': 1, 'B': 1}, ['C', 'B']), 'C')
+eq('空投票', vote_winner({}, []), None)
+
+print('\n[13] 判断题选项顺序颠倒时不能答错（回归 bug）')
+# 实测出现的真实情况：A.错  B.对 —— 选项顺序和 A=对 的假设相反
+judge_rev = q_of([('A', '错'), ('B', '对')], 'judge')
+eq('AI说T(正确) → 选「对」即B', [o['letter'] for o in targets_for(judge_rev, 'T')], ['B'])
+eq('AI说F(错误) → 选「错」即A', [o['letter'] for o in targets_for(judge_rev, 'F')], ['A'])
+
+# 正常顺序 A.对 B.错
+judge_norm = q_of([('A', '对'), ('B', '错')], 'judge')
+eq('正常序 T → A', [o['letter'] for o in targets_for(judge_norm, 'T')], ['A'])
+eq('正常序 F → B', [o['letter'] for o in targets_for(judge_norm, 'F')], ['B'])
+
+# 判断题提示词不能写死字母
+p_judge = build_prompt({'stem': '测试题干', 'type': 'judge',
+                        'options': [{'letter': 'A', 'label': '错'}, {'letter': 'B', 'label': '对'}]},
+                       reasoning=False)
+eq('判断题提示词要求输出T/F', ('输出 T' in p_judge and '输出 F' in p_judge), True)
+eq('判断题提示词不写死"选A/选B"', '正确选 A' in p_judge, False)
+eq('解析纯 T', parse_answer('T'), 'T')
+eq('解析纯 F', parse_answer('F'), 'F')
+eq('解析 ANSWER: T', parse_answer('分析…\nANSWER: T'), 'T')
+
+print('\n[14] 容器节点与精确文本节点并存时，点击坐标必须落在文字上（回归 bug）')
+# 真实页面（Element-UI 行容器）会同时暴露：
+#   ListItemControl  "A.人民安全"   矩形=整行宽 2112px → 中心 x=1647（空白区）
+#   TextControl      "A."           精确小矩形
+#   TextControl      "人民安全"      精确小矩形 → 中心 x=707
+# 旧实现按字母去重时"先到先得"，A 取到合并项(707)、B/C/D 取到容器(1647)，
+# 结果点 B/C/D 全落在选项右侧空白处 —— 页面毫无反应，程序还以为点过了。
+def mk2(text, x, y, w, h=26, cls='TextControl', enabled=True):
+    return {'text': text, 'cls': cls, 'enabled': enabled, 'x': x, 'y': y,
+            'w': w, 'h': h, 'cx': x + w // 2, 'cy': y + h // 2}
+
+
+rows = [('A', '人民安全', 655), ('B', '政治安全', 750),
+        ('C', '经济安全', 844), ('D', '军事安全', 938)]
+items = [
+    mk2('1.【单选题】（2分）', 543, 495, 260, 40),
+    mk2('总体国家安全观的根本是（ ）。', 543, 572, 458, 42),
+]
+for letter, label, y in rows:
+    items.append(mk2(f'{letter}.{label}', 591, y, 2112, 56, 'ListItemControl'))
+for letter, label, y in rows:
+    items.append(mk2(f'{letter}.', 591, y + 6, 31, 43))
+    items.append(mk2(label, 643, y + 6, 128, 43))
+
+qs = group_questions(items)
+eq('识别题数', len(qs), 1)
+if qs:
+    opts = qs[0]['options']
+    eq('选项数=4', len(opts), 4)
+    eq('字母顺序', [o['letter'] for o in opts], ['A', 'B', 'C', 'D'])
+    eq('四个选项点击 x 一致', len({o['cx'] for o in opts}), 1)
+    eq('点击 x 落在内容文字上', opts[0]['cx'], 707)
+    eq('B 的 label 是实际内容', opts[1]['label'], '政治安全')
+    eq('B 的点击 y 是文字中心', opts[1]['cy'], 777)
+
+print('\n[15] 底部按钮落在任务栏死区时能识别出来')
+eq('死区判定：屏幕最底一条', in_dead_zone(9999), True)
+eq('死区判定：页面中段不算', in_dead_zone(700), False)
+
+print('\n[16] 无字母选项：RadioButton + 纯文本「对/错」（真实智慧树考试页结构）')
+# 以下是从真实考试页 dump 出来的节点，数值一字未改：
+#   判断题 / "3、"+"网络、人工智能…（ ）。" / ○对 ○错 / 右侧答题卡 1..5
+items = [
+    mk2('国家安全体系涵盖20种安全', 120, 106, 239, 30),
+    mk2('测试题目', 402, 110, 56, 21),
+    mk2('答题卡', 1445, 195, 59, 30),
+    mk2('判断题', 113, 204, 48, 23),
+    mk2('3、', 105, 242, 32, 30),
+    mk2('网络、人工智能、数据安全是否是国家安全体系中的独立领域？（ ）。', 136, 242, 601, 30),
+    mk2('客观题', 1414, 262, 53, 26),
+    mk2('对', 155, 304, 18, 26),
+    mk2('对', 118, 307, 20, 20, 'RadioButtonControl'),
+    mk2('1', 1437, 324, 13, 30),
+    mk2('2', 1495, 324, 13, 30),
+    mk2('错', 155, 370, 18, 26),
+    mk2('错', 118, 373, 20, 20, 'RadioButtonControl'),
+    mk2('已作答', 1443, 406, 48, 23),
+    mk2('上一题', 619, 955, 53, 26),
+    mk2('下一题', 777, 955, 53, 26),
+]
+qs = group_questions(items)
+eq('识别题数', len(qs), 1)
+if qs:
+    q = qs[0]
+    eq('题型=judge（看「判断题」标记）', q['type'], 'judge')
+    eq('选项数=2', len(q['options']), 2)
+    eq('选项内容', [o['label'] for o in q['options']], ['对', '错'])
+    eq('两个选项 x 一致（都是圆圈中心）', len({o['cx'] for o in q['options']}), 1)
+    eq('点的 x 是圆圈中心 128', q['options'][0]['cx'], 128)
+    eq('A 的 y', q['options'][0]['cy'], 317)
+    eq('B 的 y', q['options'][1]['cy'], 383)
+    eq('题干去掉了题号"3、"', q['stem'].startswith('3'), False)
+    eq('题干内容正确', '独立领域' in q['stem'], True)
+    eq('答题卡数字没被当选项', '1' not in [o['label'] for o in q['options']], True)
+    eq('判对 → 选「对」即 A', [o['letter'] for o in targets_for(q, 'T')], ['A'])
+    eq('判错 → 选「错」即 B', [o['letter'] for o in targets_for(q, 'F')], ['B'])
+
+print('\n[17] 没有 Radio/CheckBox 时不许瞎猜')
+items = [
+    mk2('判断题', 113, 204, 48, 23),
+    mk2('这是一段很长的正文，看起来像题干但页面上没有可点的选项控件', 136, 242, 601, 30),
+    mk2('对', 155, 304, 18, 26),
+    mk2('错', 155, 370, 18, 26),
+]
+eq('识别题数=0（宁可不动，也不要乱点）', len(group_questions(items)), 0)
+
+print('\n[18] 题干不能取到容器节点的 DOM 标识（实测把 "checkbox-group" 喂给 AI）')
+# 真实故障复现：Element-UI 的多选组容器叫 checkbox-group，它会出现在选项上方，
+# 而且 y 比真题干更靠近选项。旧代码取"y 最大的候选"，正好取到它 ——
+# AI 收到"题干：checkbox-group"，只能把六个选项全勾上，必错。
+items = [
+    mk2('多选题', 113, 204, 48, 23),
+    mk2('下列哪些属于总体国家安全观涵盖的领域？（ ）。', 136, 242, 601, 30),
+    mk2('checkbox-group', 120, 280, 800, 300, 'GroupControl'),
+    mk2('A. 政治安全', 136, 310, 120, 26),
+    mk2('B. 军事安全', 136, 350, 120, 26),
+    mk2('C. 网络安全', 136, 390, 120, 26),
+    mk2('D. 生态安全', 136, 430, 120, 26),
+]
+qs = group_questions(items)
+eq('识别题数', len(qs), 1)
+if qs:
+    eq('题干不是 checkbox-group', qs[0]['stem'] != 'checkbox-group', True)
+    eq('题干是真正的题目', '总体国家安全观' in qs[0]['stem'], True)
+    eq('题型=multi', qs[0]['type'], 'multi')
+    eq('选项数=4', len(qs[0]['options']), 4)
+
+print('\n[19] 只有容器、没有真题干时，这题必须丢掉')
+items = [
+    mk2('多选题', 113, 204, 48, 23),
+    mk2('checkbox-group', 120, 280, 800, 300, 'GroupControl'),
+    mk2('A. 政治安全', 136, 310, 120, 26),
+    mk2('B. 军事安全', 136, 350, 120, 26),
+]
+eq('识别题数=0（宁可空着，也别瞎答）', len(group_questions(items)), 0)
+
+print('\n[20] 题干合理性检查（读歪了就整题丢掉，不许硬答）')
+from zhs_standalone import looks_like_real_stem
+for t, want, why in [
+    ('checkbox-group', False, 'DOM 标识'),
+    ('flow-ai-assistant', False, 'DOM 标识'),
+    ('已作答', False, 'UI 文案'),
+    ('客观题', False, 'UI 文案'),
+    ('对', False, '太短'),
+    ('网络、人工智能、数据安全是否是国家安全体系中的独立领域？（ ）。', True, '正常中文题干'),
+    ('下列哪些属于总体国家安全观涵盖的领域？', True, '正常中文题干'),
+    ('党的领导是根本。', True, '短但仍像句子'),
+    ('What is the capital city of France?', True, '英文题别误杀'),
+    ('el-checkbox', False, 'DOM 标识'),
+]:
+    eq(f'{why}: {t[:26]}', looks_like_real_stem(t), want)
+
+print('\n[21] 真实多选题快照（RadioButton ×6，修好前答成全选的那道）')
+# 2026-11-28 从真实考试页 dump：题干一度被读成 checkbox-group，AI 只能全选 ABCDEF。
+# 修好后题干是中文句子，答案 ABCD（排掉 E 粮食安全 / F 生态安全）。
+items = [
+    mk2('多选题', 113, 204, 48, 23),
+    mk2('在国家安全体系中，以下哪些安全领域涉及到科技和信息安全？（ ）。', 136, 242, 601, 30),
+    mk2('科技安全', 155, 304, 90, 26),
+    mk2('科技安全', 118, 307, 20, 20, 'RadioButtonControl'),
+    mk2('网络安全', 155, 370, 90, 26),
+    mk2('网络安全', 118, 373, 20, 20, 'RadioButtonControl'),
+    mk2('人工智能安全', 155, 436, 120, 26),
+    mk2('人工智能安全', 118, 439, 20, 20, 'RadioButtonControl'),
+    mk2('数据安全', 155, 502, 90, 26),
+    mk2('数据安全', 118, 505, 20, 20, 'RadioButtonControl'),
+    mk2('粮食安全', 155, 568, 90, 26),
+    mk2('粮食安全', 118, 571, 20, 20, 'RadioButtonControl'),
+    mk2('生态安全', 155, 634, 90, 26),
+    mk2('生态安全', 118, 637, 20, 20, 'RadioButtonControl'),
+    mk2('上一题', 619, 955, 53, 26),
+    mk2('下一题', 777, 955, 53, 26),
+]
+qs = group_questions(items)
+eq('识别题数', len(qs), 1)
+if qs:
+    q = qs[0]
+    eq('题型=multi', q['type'], 'multi')
+    eq('题干不是 DOM 标识', q['stem'] == 'checkbox-group', False)
+    eq('题干是真正的题目', '科技和信息安全' in q['stem'], True)
+    eq('选项数=6', len(q['options']), 6)
+    eq('字母 A-F', [o['letter'] for o in q['options']],
+       ['A', 'B', 'C', 'D', 'E', 'F'])
+    eq('六个选项 x 全一致', len({o['cx'] for o in q['options']}), 1)
+    eq('A 的 x=128（圆圈中心）', q['options'][0]['cx'], 128)
+    eq('选项 y 等差 66', q['options'][1]['cy'] - q['options'][0]['cy'], 66)
+    eq('选项内容正确', [o['label'] for o in q['options']],
+       ['科技安全', '网络安全', '人工智能安全', '数据安全', '粮食安全', '生态安全'])
+    eq('答案 ABCD 映射到前四个选项',
+       [o['letter'] for o in targets_for(q, 'ABCD')], ['A', 'B', 'C', 'D'])
+    eq('全选 ABCDEF 会映射成六个（用于告警判定）',
+       len(targets_for(q, 'ABCDEF')), 6)
+
+print('\n[22] 最后一题判定 & 提交按钮识别')
+from zhs_standalone import find_next_button, find_submit_button
+eq('「下一题」全部 disabled → 没有可翻页按钮',
+   find_next_button([mk2('下一题', 777, 955, 53, enabled=False)]), None)
+eq('有一个 enabled → 用它',
+   find_next_button([mk2('下一题', 777, 955, 53, enabled=False),
+                     mk2('下一题', 900, 900, 53, enabled=True)])['text'], '下一题')
+
+# 最后一题时那个按钮只有文字变灰、IsEnabled 仍是 True —— 所以真正的判据是
+# "点了没翻动"，由 run_loop 的 sig 比对负责，这里只测按钮挑选本身。
+submit_cases = [
+    ('普通提交', [mk2('提交', 1696, 107, 36), mk2('上一题', 619, 955, 53)], '提交'),
+    ('交卷', [mk2('交卷', 1700, 100, 60)], '交卷'),
+    ('提交试卷', [mk2('提交试卷', 1700, 100, 100)], '提交试卷'),
+    ('优先 enabled', [mk2('提交', 1700, 900, 60, enabled=False),
+                      mk2('提交', 1700, 100, 60, enabled=True)], '提交'),
+]
+for name, items, want in submit_cases:
+    got = find_submit_button(items)
+    eq(f'提交按钮: {name}', got['text'] if got else None, want)
+eq('没有提交按钮时返回 None', find_submit_button([mk2('上一题', 619, 955, 53)]), None)
+
+print('\n[23] 知识点掌握度：页面判定 & 方框名单')
+from zhs_standalone import (looks_like_mastery, looks_like_mastery_exam,
+                            has_captcha, looks_like_kp_name, read_mastery_grid,
+                            OPEN_TILE_BTN_RE, EXIT_BTN_RE)
+
+grid_page = [mk('知识点总数', 100, 300), mk('掌握度热力图', 100, 900),
+             mk('政治安全的内涵', 100, 1200)]
+eq('掌握度页判定', looks_like_mastery(grid_page), True)
+eq('考试页不是掌握度页',
+   looks_like_mastery([mk('提交作业', 100, 100), mk('下一题', 100, 200)]), False)
+eq('只有一个特征词不算掌握度页',
+   looks_like_mastery([mk('知识点总数', 100, 100)]), False)
+
+exam_page = [mk('测试题目', 500, 60), mk('多选题', 100, 200),
+             mk('答题卡', 100, 900), mk('提交', 1700, 100, 60)]
+eq('小测页判定', looks_like_mastery_exam(exam_page), True)
+eq('只有悬浮按钮不算小测页',
+   looks_like_mastery_exam([mk('提升掌握度', 100, 100, 90)]), False)
+
+eq('识别到验证码', has_captcha([mk('请完成安全验证', 500, 500)]), True)
+eq('正常页面没有验证码', has_captcha(exam_page), False)
+
+# 腾讯 tcaptcha 的 iframe 常驻在 UIA 树里：Name=「验证码」、y=-999928（隐藏文档标记）。
+# 第一次实点就是被它拦下的 —— 页面干干净净却报"出现验证码"。
+eq('常驻的隐藏验证码 iframe 不算',
+   has_captcha([mk('验证码', 42, -999928, 300, 150)]), False)
+eq('裸「验证码」不再误判', has_captcha([mk('验证码', 500, 500)]), False)
+eq('离屏的提示语也不算',
+   has_captcha([mk('请完成安全验证', 42, -999928)]), False)
+eq('可见的滑块提示才算', has_captcha([mk('拖动滑块完成拼图', 500, 500)]), True)
+eq('零尺寸节点不算', has_captcha([mk('请完成安全验证', 500, 500, 0)]), False)
+
+for text, want in [
+    ('政治安全的内涵', True),
+    ('总体国家安全观演进脉络', True),
+    ('掌握较好 100-80(含)', False),
+    ('遗漏点 0', False),
+    ('6.3%', False),
+    ('114', False),
+    ('AB', False),
+]:
+    eq(f'知识点名判定: {text}', looks_like_kp_name(text), want)
+
+eq('「提升掌握度」按钮正则', bool(OPEN_TILE_BTN_RE.match('提升掌握度')), True)
+eq('普通按钮不算开方框', bool(OPEN_TILE_BTN_RE.match('提交')), False)
+eq('返回按钮正则', bool(EXIT_BTN_RE.match('返回列表')), True)
+
+
+class FakeReader:
+    def __init__(self, lists):
+        self._lists = lists
+
+    def read_lists(self):
+        return self._lists
+
+
+def _li(name, w=126, h=126):
+    return {'name': name, 'x': 0, 'y': 0, 'w': w, 'h': h, 'cx': 5, 'cy': 5}
+
+
+fake = FakeReader([
+    {'chapter': '', 'items': [
+        _li('知识点总数'),
+        _li('政治安全的内涵'),
+        _li('政治安全的内涵'),        # 同一行重复出现，要去重
+        _li('政治安全260721.pptx'),   # 课件列表混进来的，按扩展名挡掉
+        _li('某个很长很长的资料条目', w=520, h=30),  # 长条形，按尺寸挡掉
+    ]},
+    {'chapter': '国土安全', 'items': [
+        _li('国土安全的重要性'),
+    ]},
+])
+tiles = read_mastery_grid(fake, log=lambda *a: None)
+eq('方框数量（过滤统计/重复/课件/长条）', len(tiles), 2)
+eq('第一个方框名', tiles[0]['name'], '政治安全的内涵')
+eq('章节跟着列表走', tiles[1]['chapter'], '国土安全')
+eq('index 连续', [t['index'] for t in tiles], [0, 1])
+# read_lists 给的是 name，click_item 要的是 text —— 少了这个别名会 KeyError
+eq('方框带 text 别名（click_item 用它）', tiles[0]['text'], '政治安全的内涵')
+eq('text 和 name 一致', tiles[0]['text'], tiles[0]['name'])
+
+print('\n[24] 知识点掌握度：断点续跑')
+import os as _os
+import json as _json
+import tempfile as _tempfile
+from zhs_standalone import (load_mastery_state, save_mastery_state,
+                            mastery_state_path, DEFAULT_CONFIG)
+
+_tmp = _os.path.join(_tempfile.mkdtemp(), 'ms.json')
+cfg2 = _json.loads(_json.dumps(DEFAULT_CONFIG))
+cfg2['mastery']['state_file'] = _tmp
+eq('状态文件路径跟配置走', mastery_state_path(cfg2), _tmp)
+st = load_mastery_state(cfg2)
+eq('没文件时是空状态', (st['done'], st['failed']), ([], []))
+st['done'].append('政治安全的内涵')
+eq('写入成功', save_mastery_state(cfg2, st), True)
+st2 = load_mastery_state(cfg2)
+eq('读回来对得上', st2['done'], ['政治安全的内涵'])
+eq('带上了更新时间', bool(st2.get('updated')), True)
+with open(_tmp, 'w', encoding='utf-8') as f:
+    f.write('{not json')
+eq('坏状态文件退回空状态', load_mastery_state(cfg2)['done'], [])
+
+print('\n[25] 模式分发 & 默认值')
+import zhs_standalone as Z
+
+eq('默认模式是 exam', DEFAULT_CONFIG['mode'], 'exam')
+eq('掌握度模式默认自动提交', DEFAULT_CONFIG['mastery']['auto_submit'], True)
+eq('掌握度模式默认跳过已完成', DEFAULT_CONFIG['mastery']['skip_done'], True)
+eq('后退等待时间有默认值', DEFAULT_CONFIG['mastery']['wait_back'] > 0, True)
+
+_seen = {}
+Z.run_mastery_loop = lambda cfg, should_stop=None, limit=None: _seen.setdefault('m', limit)
+Z.run_loop = lambda cfg, once=False, should_stop=None: _seen.setdefault('e', once)
+
+_c = _json.loads(_json.dumps(DEFAULT_CONFIG))
+_c['mode'] = 'mastery'
+eq('mode=mastery 走掌握度循环', Z.run_mode(_c, limit=3), 3)
+eq('  limit 透传过去了', _seen.get('m'), 3)
+_c['mode'] = 'exam'
+Z.run_mode(_c, once=True)
+eq('mode=exam 走常规循环', _seen.get('e'), True)
+_c['mode'] = 'kp'
+_seen.clear()
+eq('mode 别名 kp 也算掌握度', Z.run_mode(_c, limit=1), 1)
+
+print('\n[26] 答案落不到选项上时回退到别的候选')
+from zhs_standalone import pick_mappable, vote_winner
+q5 = {'type': 'multi', 'stem': 'x', 'key': 'x',
+      'options': [{'letter': L, 'label': L} for L in 'ABCDE']}
+eq('平票本来取先出现的 T',
+   vote_winner({'T': 1, 'ABCDE': 1}, ['T', 'ABCDE']), 'T')
+eq('但 T 落不到选项上 → 回退 ABCDE',
+   pick_mappable({'T': 1, 'ABCDE': 1}, ['T', 'ABCDE'], q5), 'ABCDE')
+eq('票多的优先，哪怕它在后面', pick_mappable({'A': 1, 'BC': 2}, ['A', 'BC'], q5), 'BC')
+eq('全是废答案 → None', pick_mappable({'T': 1, 'Z': 1}, ['T', 'Z'], q5), None)
+eq('没有票 → None', pick_mappable({}, [], q5), None)
+eq('正常答案原样返回', pick_mappable({'C': 2}, ['C'], q5), 'C')
+
+print('\n[27] 方框颜色 → 掌握度分档')
+# 下面三个色值是从实际页面截图里量出来的，别改
+eq('橙色 #FFCB66 → 橙档', Z.classify_rgb((255, 203, 102)), 'amber')
+eq('粉色 #FFA2A2 → 粉档', Z.classify_rgb((255, 162, 162)), 'red')
+eq('绿色 #8CE5A2 → 绿档', Z.classify_rgb((140, 229, 162)), 'green')
+eq('纯灰 → grey', Z.classify_rgb((150, 150, 150)), 'grey')
+eq('纯白 → grey', Z.classify_rgb((255, 255, 255)), 'grey')
+eq('浅灰底 #E9ECEF → grey', Z.classify_rgb((233, 236, 239)), 'grey')
+eq('蓝色不属于任何档 → other', Z.classify_rgb((66, 133, 244)), 'other')
+
+_h, _s = Z.rgb_hue_sat((255, 203, 102))
+eq('橙色色相 ≈ 40', 38 <= _h <= 42, True)
+eq('橙色饱和度足够', _s > 0.5, True)
+_h2, _s2 = Z.rgb_hue_sat((140, 229, 162))
+eq('绿色色相 ≈ 135', 130 <= _h2 <= 140, True)
+eq('灰色饱和度为 0', Z.rgb_hue_sat((150, 150, 150))[1], 0.0)
+
+
+class _FakePix:
+    def __init__(self, rgb):
+        self.rgb = rgb
+
+    def pixel(self, x, y):
+        return self.rgb
+
+
+_real_pix = Z.pyautogui
+_tile = {'name': 'x', 'x': 0, 'y': 0, 'w': 100, 'h': 100, 'cx': 50, 'cy': 50}
+
+Z.pyautogui = _FakePix((255, 203, 102))
+eq('橙色方框读成 amber', Z.tile_band(_tile), 'amber')
+eq('橙色不算全对', Z.tile_is_done(_tile), False)
+
+Z.pyautogui = _FakePix((255, 162, 162))
+eq('粉色方框读成 red', Z.tile_band(_tile), 'red')
+
+Z.pyautogui = _FakePix((140, 229, 162))
+eq('绿色方框读成 green', Z.tile_band(_tile), 'green')
+eq('绿色算全对', Z.tile_is_done(_tile), True)
+
+Z.pyautogui = _FakePix((233, 236, 239))
+eq('灰底方框读成 grey（没做过）', Z.tile_band(_tile), 'grey')
+
+Z.pyautogui = _real_pix
+
+eq('优先级：粉最差，灰在橙之后',
+   Z.BAND_RANK['red'] < Z.BAND_RANK['amber'] < Z.BAND_RANK['grey'], True)
+eq('绿色排最后（永远最后才被考虑）',
+   Z.BAND_RANK['green'] > Z.BAND_RANK['other'], True)
+eq('redo_till_green 默认开', Z.DEFAULT_CONFIG['mastery']['redo_till_green'], True)
+eq('默认只跑一遍（靠当场重做补满分）', Z.DEFAULT_CONFIG['mastery']['max_passes'], 1)
+eq('单点当场重做默认 3 次', Z.DEFAULT_CONFIG['mastery']['max_attempts'], 3)
+eq('默认按页面顺序（visual）', Z.DEFAULT_CONFIG['mastery']['priority'], 'order')
+eq('skip_green 默认开', Z.DEFAULT_CONFIG['mastery']['skip_green'], True)
+
+print('\n[28] 精确掌握度：绿色只有 80~100，必须读百分比')
+eq('解析 100%',
+   Z.MASTERY_PCT_RE.search('政治安全的内涵 掌握度：100% 提升掌握度').group(1), '100')
+eq('解析 80%', Z.MASTERY_PCT_RE.search('掌握度: 80%').group(1), '80')
+eq('全角冒号也认', Z.MASTERY_PCT_RE.search('掌握度：60%').group(1), '60')
+eq('没有百分比的文本不匹配', Z.MASTERY_PCT_RE.search('当前知识点掌握度'), None)
+
+
+class _FakeReader:
+    def __init__(self, items):
+        self.items = items
+
+    def read(self):
+        return self.items
+
+    def read_window(self):
+        return []
+
+
+_saved_hover = Z.hover_tile
+Z.hover_tile = lambda t: True          # 测试里别真的动鼠标
+
+_ptile = {'name': 'x', 'x': 0, 'y': 0, 'w': 100, 'h': 100, 'cx': 500, 'cy': 500}
+
+# 页面左下角常驻一个「当前知识点掌握度」面板，距离判定要把它的数字挡掉
+_items = [
+    {'text': '当前知识点掌握度 42%', 'cx': 100, 'cy': 900},
+    {'text': '政治安全的内涵 掌握度：100% 提升掌握度', 'cx': 520, 'cy': 505},
+]
+eq('取离方框最近的那个', Z.read_mastery_pct(_FakeReader(_items), _ptile, settle=0), 100)
+eq('只有远处的面板时返回 None',
+   Z.read_mastery_pct(_FakeReader([{'text': '掌握度 42%', 'cx': 100, 'cy': 950}]),
+                      _ptile, settle=0), None)
+eq('什么都没有时返回 None', Z.read_mastery_pct(_FakeReader([]), _ptile, settle=0), None)
+eq('超范围百分比不算',
+   Z.read_mastery_pct(_FakeReader([{'text': '掌握度 250%', 'cx': 505, 'cy': 505}]),
+                      _ptile, settle=0), None)
+
+Z.hover_tile = _saved_hover
+eq('target_pct 默认 100', Z.DEFAULT_CONFIG['mastery']['target_pct'], 100)
+
+print('\n[29] 滚动 / 可见性判断')
+eq('visible_names 只留屏幕内的', Z.visible_names([
+    {'name': 'a', 'cx': 100, 'cy': 100},
+    {'name': 'b', 'cx': 100, 'cy': -999928},
+]), ('a',))
+eq('空列表就是空的', Z.visible_names([]), ())
+eq('任务栏死区里的不算可见',
+   Z.is_visible({'name': 'c', 'x': 0, 'y': 1070, 'w': 10, 'h': 10, 'cx': 5, 'cy': 1075}),
+   False)
+eq('屏幕外的不算可见',
+   Z.is_visible({'name': 'd', 'x': 0, 'y': 2000, 'w': 10, 'h': 10, 'cx': 5, 'cy': 2005}),
+   False)
+eq('没有可见方框时 grid_anchor 返回 None', Z.grid_anchor([]), None)
+_an = Z.grid_anchor([
+    {'name': 'a', 'x': 700, 'y': 300, 'w': 126, 'h': 126, 'cx': 763, 'cy': 363},
+    {'name': 'b', 'x': 900, 'y': 300, 'w': 126, 'h': 126, 'cx': 963, 'cy': 363},
+])
+eq('grid_anchor 落在可见方框上', (_an[0], _an[1]) in ((763, 363), (963, 363)), True)
+
+# 输出的顺序必须和人眼看到的一致：先上下（一行行），再左右
+_messy = [
+    {'name': 'r2c1', 'x': 0, 'y': 488, 'w': 126, 'h': 126, 'cx': 60, 'cy': 551},
+    {'name': 'r1c2', 'x': 0, 'y': 352, 'w': 126, 'h': 126, 'cx': 200, 'cy': 415},
+    {'name': 'r1c1', 'x': 0, 'y': 352, 'w': 126, 'h': 126, 'cx': 60, 'cy': 415},
+]
+eq('按视觉顺序排（先上下再左右）',
+   [t['name'] for t in Z.sort_tiles_visual(_messy)],
+   ['r1c1', 'r1c2', 'r2c1'])
+
+print('\n[30] 交付：双模式 + 额度码')
+_c = {'ai': {'mode': 'author',
+             'relay_url': 'http://h/relay/v1/chat/completions',
+             'relay_code': 'ZHS-AAAA-BBBB'}}
+eq('author 模式拿额度码当凭据',
+   Z.ai_endpoint(_c),
+   ('http://h/relay/v1/chat/completions', 'ZHS-AAAA-BBBB', 'deepseek-chat'))
+eq('额度地址要把 /chat/completions 去掉',
+   Z.quota_url(_c), 'http://h/relay/v1/quota')
+eq('配好码就不用弹向导', Z.needs_ai_setup(_c), False)
+
+_c2 = {'ai': {'mode': 'author', 'relay_url': 'http://h/relay/v1/chat/completions',
+              'relay_code': ''}}
+eq('没码就要弹向导', Z.needs_ai_setup(_c2), True)
+
+_c3 = {'ai': {'mode': 'self',
+              'base_url': 'https://api.deepseek.com/chat/completions',
+              'api_key': 'sk-x'}}
+eq('self 模式用自己的 key', Z.ai_endpoint(_c3)[1], 'sk-x')
+eq('self 模式不走额度接口', Z.quota_url(_c3), 'https://api.deepseek.com/v1/quota')
+eq('两种模式都不该把 key 打进包里', Z.DEFAULT_CONFIG['ai']['relay_code'], '')
+
+print('\n' + '=' * 52)
+print(f'通过 {PASS} / 失败 {FAIL} / 共 {PASS + FAIL}')
+print('=' * 52)
+sys.exit(0 if FAIL == 0 else 1)

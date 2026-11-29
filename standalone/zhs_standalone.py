@@ -1,0 +1,3305 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+智慧树独立答题程序（无注入版）
+================================================================================
+设计目标：不装扩展、不注入任何脚本、不修改页面 —— 智慧树的"异常脚本"检测抓不到。
+
+原理：
+    1. Windows UIA（UI Automation）→ 从浏览器【外部】读取页面文本 + 精确屏幕坐标
+    2. 按坐标把扁平文本重建成"题干 + 选项"结构
+    3. 题库 / AI 算出答案
+    4. pyautogui（底层 SendInput）→ 发真实鼠标点击，等价人手操作
+
+用法：
+    python zhs_standalone.py --config config.json          # 正常运行
+    python zhs_standalone.py --dry-run                     # 只识别不点击
+    python zhs_standalone.py --probe                       # 诊断：看能读到什么
+    python zhs_standalone.py --once                        # 只处理当前一屏
+
+依赖：
+    pip install uiautomation pyautogui
+================================================================================
+"""
+
+import argparse
+import ctypes
+import difflib
+import json
+import os
+import random
+import re
+import signal
+import sys
+import time
+import urllib.request
+import urllib.error
+
+# pythonw / 双击 exe 启动时没有控制台，sys.stdout 可能是 None ——
+# 无脑 reconfigure 会让 import 直接崩掉，GUI 那边就完全起不来。
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None:
+        try:
+            _stream.reconfigure(encoding='utf-8')
+        except Exception:
+            pass
+
+try:
+    import uiautomation as auto
+except ImportError:
+    print('缺少依赖: pip install uiautomation pyautogui')
+    sys.exit(1)
+
+try:
+    import pyautogui
+    pyautogui.FAILSAFE = True   # 鼠标甩到左上角可紧急停止
+    pyautogui.PAUSE = 0.05
+except ImportError:
+    print('缺少依赖: pip install pyautogui')
+    sys.exit(1)
+
+
+# ══════════════════════════════════════════════════════════════════
+#  配置
+# ══════════════════════════════════════════════════════════════════
+DEFAULT_CONFIG = {
+    "dry_run": True,
+    # "exam"    = 一场考试/作业，答完一屏翻下一屏（老模式）
+    # "mastery" = 知识点掌握度：116 个方框逐个进去答题 → 提交 → 退回列表 → 下一个
+    "mode": "exam",
+    "interval_ms": 800,
+    "browser_keyword": "edge",
+    "bank_path": "bank.json",
+    # 点之前重读一次页面，按"题干 + 字母"重新定位目标选项。
+    # AI 要想几秒，这期间页面可能重排/滚动/弹窗，缓存的坐标会过期。
+    "verify_before_click": True,
+    # 答完最后一题后自动点「提交」。默认关 —— 提交不可逆，
+    # 要开就在 config.json 里写 "auto_submit": true。
+    "auto_submit": False,
+    "ai": {
+        "enabled": False,
+        # "" = 还没选；"self" = 用用户自己的 key；"author" = 走作者的中转服务
+        "mode": "",
+        "base_url": "https://api.deepseek.com/chat/completions",
+        "api_key": "",
+        "model": "deepseek-chat",
+        # author 模式用：作者部署的中转地址（**作者的 key 只放在服务端**，
+        # 绝不打进客户端 —— 进了包就等于公开，任何"加密"都只是拖时间）
+        "relay_url": "",
+        # author 模式用：额度码（ZHS-XXXX-XXXX）。不是 API key ——
+        # 作者的 key 只在服务端，这个码只决定"能问几次"。
+        "relay_code": "",
+        "timeout": 25,
+        # 让模型先分析再给答案：准确率明显更高，token 多花一百来个
+        "reasoning": True,
+        # 自洽采样：同一题问 N 次取多数票。1=关闭；3=准确率再升一档，成本×3
+        "samples": 1,
+        "sample_temperature": 0.7,
+    },
+    "click_offset_x": 0,
+    "smooth_move": True,
+    # ── 知识点掌握度模式专用 ──
+    # 一个知识点就是一次独立的小测（实测 5 题），进去答完必须提交、
+    # 退出、再点下一个方框。这些参数只在这个模式下生效。
+    "mastery": {
+        # 每个知识点小测答完是否自动点「提交」。默认开 —— 这个模式下
+        # 不提交就等于白跑一趟（掌握度不会涨），所以要开。
+        "auto_submit": True,
+        # 本次最多跑几个知识点。0 = 不限制（116 个方框全跑一遍）
+        "limit_per_run": 0,
+        # 已经跑过的知识点跳过（记在 state_file 里，重启继续）
+        "skip_done": True,
+        # 方框颜色 = 掌握度分档（绿=全对/橙=一般/粉=薄弱/灰=没做过）。
+        # 绿色直接跳过；其余的重做。
+        "skip_green": True,
+        # 重做到全绿为止：每遍只挑非绿的做，做完重扫，还有非绿的就再来一遍
+        "redo_till_green": True,
+        # "全对"的分数线。颜色只分到档（绿=80~100），
+        # 真正算数的只有悬浮框里的百分比，所以这条决定什么算完成。
+        "target_pct": 100,
+        # 同一个知识点最多**当场**重做几次（交完卷读到不满分就立刻再来一次）。
+        # 这是"一趟跑完"的关键：不靠反复重跑，而是一个点内补到满分。
+        "max_attempts": 3,
+        # 最多做几遍，防死循环。通常用不到 —— 当场重做已经把问题解决了
+        "max_passes": 1,
+        # 排序：order=按页面上看到的顺序（一行行往下）；worst=先补最差的
+        "priority": "order",
+        "state_file": "mastery_state.json",
+        # 点开方框后等小测页加载的时间（秒）。机器慢就调大
+        "wait_open": 2.2,
+        # 提交后退回列表页等的时间
+        "wait_back": 2.5,
+        # 翻到下一题后等的时间
+        "wait_page": 1.6,
+        # 单个知识点最多翻多少屏，防死循环
+        "max_pages": 40,
+        # 遇到验证码就停手，交给人点
+        "stop_on_captcha": True,
+    },
+}
+
+
+def app_dir():
+    """
+    "用户数据"该放在哪：打包成 exe 之后是 exe 所在目录（config.json / bank.json
+    要挨着 exe，用户才好改），没打包时是脚本目录。
+    """
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def resource_dir():
+    """只读资源（webui.html 之类被打进包里的东西）在哪。"""
+    base = getattr(sys, '_MEIPASS', None)
+    if base:
+        return base
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def resolve_side_file(name, default='config.json'):
+    """
+    在几个地方找同名的可编辑文件：exe 旁边 → 资源包里 → 当前工作目录。
+    找不到就返回 exe 旁边的路径（调用方会退回默认配置）。
+    """
+    if not name:
+        name = default
+    if os.path.isabs(name):
+        return name
+    for base in (app_dir(), resource_dir(), os.getcwd()):
+        p = os.path.join(base, name)
+        if os.path.exists(p):
+            return p
+    return os.path.join(app_dir(), name)
+
+
+def load_config(path):
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    path = resolve_side_file(path, 'config.json')
+    if path and os.path.exists(path):
+        with open(path, 'r', encoding='utf-8') as f:
+            user = json.load(f)
+        for k, v in user.items():
+            if k == 'ai' and isinstance(v, dict):
+                cfg['ai'].update(v)
+            else:
+                cfg[k] = v
+    return cfg
+
+
+def needs_ai_setup(cfg):
+    """AI 还没配好？首次启动向导据此决定要不要弹出来。"""
+    ai = cfg.get('ai') or {}
+    mode = ai.get('mode') or ''
+    if mode == 'self':
+        return not (ai.get('api_key') and ai.get('base_url'))
+    if mode == 'author':
+        # 作者的 key 在服务端，客户端只需要一个额度码
+        return not (ai.get('relay_url') and ai.get('relay_code'))
+    return True
+
+
+def ai_endpoint(cfg):
+    """
+    返回 (url, credential, model)。
+
+    author 模式下 credential 是**额度码**，不是 API key ——
+    作者的 DeepSeek key 只在服务端，客户端拿不到，逆向也拿不到。
+    额度码会以 `Authorization: Bearer <码>` 发出去，服务端据此扣次数。
+    """
+    ai = cfg.get('ai') or {}
+    model = ai.get('model') or 'deepseek-chat'
+    if ai.get('mode') == 'author':
+        return ((ai.get('relay_url') or '').strip(),
+                (ai.get('relay_code') or '').strip(),
+                model)
+    return ((ai.get('base_url') or '').strip(),
+            (ai.get('api_key') or '').strip(),
+            model)
+
+
+def quota_url(cfg):
+    """
+    额度查询地址：把 .../v1/chat/completions 换成 .../v1/quota。
+
+    不能用 rsplit('/') 只砍最后一段 —— 那会得到 .../v1/chat/v1/quota。
+    """
+    url, _cred, _m = ai_endpoint(cfg)
+    if not url:
+        return ''
+    u = url.strip().rstrip('/')
+    for suffix in ('/chat/completions', '/completions'):
+        if u.endswith(suffix):
+            u = u[:-len(suffix)]
+            break
+    if u.endswith('/v1'):
+        return u + '/quota'
+    return u + '/v1/quota'
+
+
+def fetch_quota(cfg, timeout=6):
+    """
+    查剩余额度。返回 dict（含 left/total/used）或 None。
+
+    只读，不扣次数。界面用它在启动时和每轮之后刷新余量。
+    """
+    url = quota_url(cfg)
+    _u, cred, _m = ai_endpoint(cfg)
+    if not url or not cred:
+        return None
+    req = urllib.request.Request(url, headers={'Authorization': f'Bearer {cred}'},
+                                 method='GET')
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode('utf-8'))
+    except Exception:
+        return None
+
+
+# ══════════════════════════════════════════════════════════════════
+#  文本归一化（与浏览器版完全一致）
+# ══════════════════════════════════════════════════════════════════
+PUNCT = re.compile(r'[\s\u00a0，,。.、；;：:！!？?"\'“”‘’（）()【】\[\]〈〉《》<>·—\-_+=/*@#￥$%^&|\\~`]')
+LEAD_NO = re.compile(r'^\s*(?:\d+[.、)]|第\s*\d+\s*题)\s*')
+EMPTY_PAREN = re.compile(r'[（(]\s*[）)]')
+
+
+def norm(s: str) -> str:
+    s = LEAD_NO.sub('', str(s or ''))
+    s = EMPTY_PAREN.sub('', s)
+    s = PUNCT.sub('', s)
+    return s.lower()
+
+
+# ══════════════════════════════════════════════════════════════════
+#  读屏
+# ══════════════════════════════════════════════════════════════════
+# 只认这些进程的窗口才可能是真浏览器。
+BROWSER_PROCS = {
+    'msedge.exe', 'chrome.exe', 'firefox.exe', 'brave.exe', 'opera.exe',
+    'vivaldi.exe', 'chromium.exe', '360se.exe', '360chrome.exe',
+    'sogouexplorer.exe', 'qqbrowser.exe', 'liebao.exe',
+}
+
+QUERY_LIMITED_INFORMATION = 0x1000
+
+
+def proc_name(hwnd):
+    """窗口所属进程的可执行文件名（小写）。拿不到就返回空串。"""
+    try:
+        pid = ctypes.c_ulong(0)
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ''
+        h = ctypes.windll.kernel32.OpenProcess(QUERY_LIMITED_INFORMATION, False, pid.value)
+        if not h:
+            return ''
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = ctypes.c_ulong(1024)
+            if ctypes.windll.kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                return os.path.basename(buf.value).lower()
+            return ''
+        finally:
+            ctypes.windll.kernel32.CloseHandle(h)
+    except Exception:
+        return ''
+
+
+class ScreenReader:
+    def __init__(self, browser_keyword='edge'):
+        self.keyword = browser_keyword.lower()
+        self.win = None
+        self.doc = None
+
+    def _find_window(self):
+        cands = []
+        for w in auto.GetRootControl().GetChildren():
+            try:
+                if 'Chrome_WidgetWin' not in (w.ClassName or ''):
+                    continue
+                nm = (w.Name or '').replace('\u200b', '')
+                if 'devtools' in nm.lower():
+                    continue
+                cands.append((w, nm, proc_name(int(w.NativeWindowHandle))))
+            except Exception:
+                pass
+
+        # 1) 标题里带关键字，而且确实是浏览器进程
+        for w, nm, proc in cands:
+            if self.keyword in nm.lower() and proc in BROWSER_PROCS:
+                return w
+        # 2) 退一步：只要浏览器进程就行（标题可能还没加载完 / 是别的浏览器）
+        for w, nm, proc in cands:
+            if proc in BROWSER_PROCS:
+                return w
+        # 3) 不再瞎猜。
+        # 以前这里是 cands[-1] —— Chromium 内核的豆包、VS Code、微信开发者工具
+        # 都是 Chrome_WidgetWin_1，会被当成浏览器抓进来，把聊天记录当题目狂点。
+        return None
+
+    def _find_content_doc(self, max_depth=24):
+        """
+        枚举所有 Document，挑出真正的页面内容。
+
+        注意：浏览器开着多个标签页时，UIA 树里可能有多个有内容的 Document。
+        只按"文本最多"挑会选错（学习页往往比作业页文本多），
+        所以先看有没有考试特征，再比文本量。
+        """
+        docs = []
+        stack = [(self.win, 0)]
+        while stack:
+            node, d = stack.pop(0)
+            if d > max_depth:
+                continue
+            try:
+                if node.ControlTypeName == 'DocumentControl':
+                    docs.append(node)
+                    continue
+                kids = node.GetChildren()
+            except Exception:
+                continue
+            for c in kids:
+                stack.append((c, d + 1))
+
+        best, best_score = None, -1
+        for doc in docs:
+            items = self._dump(doc, max_nodes=300)
+            n = sum(1 for i in items if len(i['text']) >= 2)
+            if n == 0:
+                continue
+            exam_hits = sum(1 for i in items if EXAM_HINT_RE.search(i['text']))
+            # 知识点掌握度页（方框列表）没有"提交作业/下一题"这些字样，
+            # 只按考试特征挑会挑到别的标签页上去。给它同等的权重。
+            mastery_hits = sum(1 for i in items if MASTERY_HINT_RE.search(i['text']))
+            # 有考试/掌握度特征的权重远高于纯文本量
+            score = (exam_hits + mastery_hits) * 1000 + n
+            if score > best_score:
+                best, best_score = doc, score
+        return best
+
+    def _dump(self, ctrl, max_nodes=8000, max_depth=80):
+        out = []
+        stack = [(ctrl, 0)]
+        while stack and len(out) < max_nodes:
+            node, depth = stack.pop(0)
+            if depth > max_depth:
+                continue
+            try:
+                name = (node.Name or '').strip()
+                if name:
+                    r = node.BoundingRectangle
+                    if r.width() > 0 and r.height() > 0:
+                        try:
+                            enabled = bool(node.IsEnabled)
+                        except Exception:
+                            enabled = True
+                        out.append({
+                            'text': name,
+                            'cls': node.ControlTypeName,
+                            'enabled': enabled,
+                            'x': r.left,
+                            'y': r.top,
+                            'w': r.width(),
+                            'h': r.height(),
+                            'cx': r.left + r.width() // 2,
+                            'cy': r.top + r.height() // 2,
+                        })
+                for c in node.GetChildren():
+                    stack.append((c, depth + 1))
+            except Exception:
+                continue
+        return out
+
+    def connect(self):
+        self.win = self._find_window()
+        if not self.win:
+            return False
+        self.doc = self._find_content_doc()
+        return self.doc is not None
+
+    def read(self):
+        if not self.doc:
+            if not self.connect():
+                return []
+        try:
+            return self._dump(self.doc)
+        except Exception:
+            self.doc = None
+            return []
+
+    def read_lists(self, max_depth=40):
+        """
+        按控件层级取「列表 → 列表项」，而不是靠扁平文本去猜。
+
+        知识点掌握度页的结构是：章节标题 + 该章节的 list，
+        list 下面每个 listitem 就是一个方框。
+        扁平读法会把图例（掌握较好/掌握一般/遗漏点）和章节名
+        一起混进方框名单里，点下去就是点空白。
+        返回 [{'chapter': 章节名, 'items': [{'name','rect...'}...]}, ...]
+
+        遍历必须是**深度优先前序**：章节标题和 list 是兄弟节点，
+        只有按文档顺序走，轮到 list 时 hand[0] 才正好是它上面那个标题。
+        最开始写成广度优先，兄弟之间不共享状态 —— 实测 114 个方框坐标全对，
+        chapter 一个都没有，probe 里全是 '?'。
+        """
+        if not self.doc:
+            if not self.connect():
+                return []
+        out = []
+        try:
+            root = self.doc
+        except Exception:
+            return []
+        hand = ['']                      # 当前章节名，靠文档顺序在兄弟间传递
+        stack = [(root, 0)]
+        while stack:
+            node, depth = stack.pop()
+            if depth > max_depth:
+                continue
+            try:
+                cls = node.ControlTypeName
+            except Exception:
+                continue
+
+            if cls == 'ListControl':
+                try:
+                    kids = node.GetChildren()
+                except Exception:
+                    kids = []
+                items = []
+                for li in kids:
+                    try:
+                        if li.ControlTypeName != 'ListItemControl':
+                            continue
+                        nm = (li.Name or '').strip()
+                        r = li.BoundingRectangle
+                        if not nm or r.width() <= 0 or r.height() <= 0:
+                            continue
+                        items.append({
+                            'name': nm,
+                            'chapter': hand[0],
+                            'x': r.left, 'y': r.top,
+                            'w': r.width(), 'h': r.height(),
+                            'cx': r.left + r.width() // 2,
+                            'cy': r.top + r.height() // 2,
+                        })
+                    except Exception:
+                        continue
+                if items:
+                    out.append({'chapter': hand[0], 'items': items})
+                # list 里面不会再有 list，别往下钻（省时间）
+                continue
+
+            try:
+                if cls in ('TextControl', 'HeadingControl'):
+                    nm = (node.Name or '').strip()
+                    # 图例、统计数字不算章节名
+                    if nm and not MASTERY_HINT_RE.search(nm) and 1 < len(nm) <= 40:
+                        hand[0] = nm
+            except Exception:
+                pass
+
+            try:
+                kids = node.GetChildren()
+            except Exception:
+                continue
+            # 逆序压栈 = 弹出时正好是文档顺序（深度优先前序）
+            for c in reversed(kids):
+                stack.append((c, depth + 1))
+        return out
+
+    def read_window(self, max_nodes=1500):
+        """
+        从**整个窗口**读，而不是只读当前 Document。
+
+        Chromium 的悬浮层/弹层有时是独立的 HWND，或者挂在 Document 之外的
+        容器里 —— 这时候 read() 看不到它，但东西其实在屏幕上。
+        当作 read() 找不到目标时的兜底。
+        """
+        if not self.win:
+            if not self.connect():
+                return []
+        try:
+            return self._dump(self.win, max_nodes=max_nodes)
+        except Exception:
+            return []
+
+    def maximize(self):
+        """
+        把浏览器窗口最大化。
+
+        不开这一下，网格很可能有一大半在屏幕外：UIA 照样给出整份坐标，
+        但读像素会 GetPixel failed，点击也点不到。
+        最大化之后可视面积才够，剩下的交给滚动。
+        """
+        try:
+            hwnd = int(self.win.NativeWindowHandle)
+        except Exception:
+            return False
+        try:
+            # SW_MAXIMIZE = 3
+            ctypes.windll.user32.ShowWindow(hwnd, 3)
+            time.sleep(0.6)
+            return True
+        except Exception:
+            return False
+
+    def foreground_is_ours(self):
+        """前台窗口是不是我们自己。"""
+        try:
+            return ctypes.windll.user32.GetForegroundWindow() == int(self.win.NativeWindowHandle)
+        except Exception:
+            return False
+
+    def bring_to_front(self, tries=3):
+        """
+        最大化 + 抢到前台，然后**确认**真的在前台。
+
+        为什么必须确认：这个程序是真的在点鼠标。如果浏览器被游戏、全屏视频
+        或者别的窗口盖着，点下去就是点在别人身上 —— 实测屏幕截图整体是
+        #202430 这种深色，说明读到的根本不是网页。
+
+        Windows 有前台锁，一次 SetForegroundWindow 常常被拒。这里连着试四种：
+          1. SW_RESTORE + SW_MAXIMIZE
+          2. 按一下 ALT 再 SetForegroundWindow（老办法，够用一半场景）
+          3. AttachThreadInput 到当前前台线程 —— 对"前台属于别的线程"最有效
+          4. 最小化再还原 —— 最能抢到前台的一招，代价是界面会闪一下
+        """
+        user32 = ctypes.windll.user32
+        try:
+            hwnd = int(self.win.NativeWindowHandle)
+        except Exception:
+            return False
+
+        def is_fg():
+            try:
+                return user32.GetForegroundWindow() == hwnd
+            except Exception:
+                return False
+
+        for _ in range(max(1, tries)):
+            if is_fg():
+                return True
+
+            try:
+                user32.ShowWindow(hwnd, 9)      # SW_RESTORE
+                user32.ShowWindow(hwnd, 3)      # SW_MAXIMIZE
+            except Exception:
+                pass
+            time.sleep(0.15)
+            if is_fg():
+                return True
+
+            try:
+                user32.keybd_event(0x12, 0, 0, 0)     # ALT down
+                user32.SetForegroundWindow(hwnd)
+                user32.keybd_event(0x12, 0, 2, 0)     # ALT up
+            except Exception:
+                pass
+            time.sleep(0.15)
+            if is_fg():
+                return True
+
+            try:
+                fg = user32.GetForegroundWindow()
+                tid_fg = user32.GetWindowThreadProcessId(fg, None)
+                tid_me = ctypes.windll.kernel32.GetCurrentThreadId()
+                if tid_fg and tid_me and tid_fg != tid_me:
+                    user32.AttachThreadInput(tid_me, tid_fg, True)
+                    user32.SetForegroundWindow(hwnd)
+                    user32.AttachThreadInput(tid_me, tid_fg, False)
+            except Exception:
+                pass
+            time.sleep(0.20)
+            if is_fg():
+                return True
+
+            try:
+                user32.ShowWindow(hwnd, 6)      # SW_MINIMIZE
+                time.sleep(0.20)
+                user32.ShowWindow(hwnd, 9)      # SW_RESTORE
+            except Exception:
+                pass
+            time.sleep(0.35)
+
+        return is_fg()
+
+    def activate(self):
+        try:
+            self.win.SetActive()
+            self.win.SetFocus()
+            return True
+        except Exception:
+            return False
+
+
+# ══════════════════════════════════════════════════════════════════
+#  文本 → 题目结构（按坐标重建）
+# ══════════════════════════════════════════════════════════════════
+OPT_RE = re.compile(r'^\s*([A-Ha-h])\s*[.、)．:：]\s*(.*)$')
+BARE_LETTER_RE = re.compile(r'^\s*([A-Ha-h])\s*[.、)．:：]?\s*$')
+QTYPE_RE = re.compile(r'(单选题|多选题|判断题|填空题)')
+# 纯题型行，如 "1.【单选题】（2分）" / "（判断题）" —— 不能并进题干
+QTYPE_LINE_RE = re.compile(
+    r'^\s*[\d\s.、)）]*'
+    r'[【（(]?\s*(单选|多选|判断|填空)题?\s*[】）)]?'
+    r'\s*[（(]?\s*\d*\s*分?\s*[）)]?\s*$'
+)
+
+JUDGE_T = re.compile(r'^(正确|对|√|是|true)$', re.I)
+JUDGE_F = re.compile(r'^(错误|错|×|否|false)$', re.I)
+
+# 用来判断"这个 Document 是不是考试/作业页"
+EXAM_HINT_RE = re.compile(r'提交作业|下一题|上一题|保存作业|总题数|交卷|总分数|第\d+部分|考试剩余时间')
+
+# 知识点掌握度页（一堆方框的那页）的特征文本
+MASTERY_HINT_RE = re.compile(r'知识点总数|平均掌握度|掌握度热力图|提升掌握度|遗漏点|薄弱点个数|免考个数')
+# 点进某个知识点之后那张小测页的特征文本
+MASTERY_EXAM_HINT_RE = re.compile(r'测试题目|答题卡|提升掌握度')
+# 方框悬浮出来那个「提升掌握度」按钮
+OPEN_TILE_BTN_RE = re.compile(r'^\s*(提升掌握度|去提升|开始测试|开始答题|去答题)\s*$')
+# 小测答完后用来退出的按钮（实测这页没有，得靠 Alt+←）
+EXIT_BTN_RE = re.compile(r'^\s*(返回|返回列表|退出|关闭|完成|我知道了|结束)\s*$')
+# 验证码。看到就停手，不硬冲
+# 注意：这里**不能**写裸的「验证码」或 tcaptcha —— 腾讯那个 tcaptcha iframe
+# 一直挂在 UIA 树里，Name 就是「验证码」，坐标 y=-999928（隐藏文档的标记）。
+# 按文本匹配的话每一页都会被判成"有验证码"，整个模式第一步就停。
+CAPTCHA_HINT_RE = re.compile(
+    r'请完成安全验证|拖动滑块|滑动验证|请按住滑块|人机验证|请完成验证|点击完成验证|验证失败')
+
+
+def is_offscreen(it, limit=-10000):
+    """UIA 里隐藏/离屏节点会带一个夸张的负坐标（实测 -999928）。"""
+    return it.get('y', 0) < limit or it.get('cy', 0) < limit
+
+
+def looks_like_exam(items):
+    """页面里有没有作业/考试页的特征文本。用来挡住"对着聊天窗口乱点"。"""
+    return any(EXAM_HINT_RE.search(it['text']) for it in items)
+
+
+def looks_like_mastery(items):
+    """是不是那页「知识点掌握度」——顶部有 114 知识点总数 / 掌握度热力图。"""
+    hits = sum(1 for it in items if MASTERY_HINT_RE.search(it['text']))
+    return hits >= 2
+
+
+def looks_like_mastery_exam(items):
+    """是不是某个知识点点进去之后的那个小测页。"""
+    texts = [it['text'] for it in items]
+    if not any(MASTERY_EXAM_HINT_RE.search(t) for t in texts):
+        return False
+    # 小测页一定有题干或答题卡；只有个"提升掌握度"按钮的，是列表页的悬浮框
+    return any(QTYPE_RE.search(t) for t in texts) or any(t.strip() == '答题卡' for t in texts)
+
+
+def has_captcha(items):
+    """
+    页面上真的冒出验证码了吗。看到就停手，别硬冲。
+
+    必须排掉离屏节点：腾讯验证码的 iframe（tcaptcha_iframe_dy）**常驻**在树里，
+    Name 是「验证码」、坐标 y=-999928。第一次实点就是被它拦下的 ——
+    日志显示"出现验证码"，但其实方框列表干干净漄，什么都没弹。
+    """
+    for it in items:
+        if is_offscreen(it):
+            continue
+        if it.get('w', 0) <= 0 or it.get('h', 0) <= 0:
+            continue
+        if CAPTCHA_HINT_RE.search(it['text']):
+            return True
+    return False
+
+
+# 只有字母+标点、没有内容的节点，例如 "A." / "A、" / "B"
+LETTER_ONLY_RE = re.compile(r'^\s*([A-Ha-h])\s*[.、)．:：]?\s*$')
+
+# 会把整行子节点文本拼成自己名字的"容器"类控件。
+# 它们和逐字节点是重复的，且矩形是整行宽 —— 拿中心点去点会落到右半边空白。
+CONTAINER_CLS = {
+    'ListItemControl', 'DataItemControl', 'TreeItemControl',
+    'GroupControl', 'TabItemControl',
+}
+
+# 前端容器把自己的 class/id 暴露成 UIA Name 的形状：checkbox-group、el-radio、flow-ai-assistant。
+# 这类东西绝不能当题干 —— 实测把 "checkbox-group" 当题干喂给 AI，它只能把六个选项全勾上。
+# 中文题干、数字开头（1937年）、带空格的句子都不会命中这条。
+DOM_ID_RE = re.compile(r'^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)+$')
+
+# 页面上那些不是题目的文案
+UI_NOISE_RE = re.compile(r'^\s*(已作答|未作答|客观题|主观题|答题卡|测试题目|上一题|下一题|'
+                         r'提交|保存|返回|收起|展开|查看)')
+CJK_RE = re.compile(r'[\u4e00-\u9fff]')
+
+
+def looks_like_real_stem(text):
+    """
+    题干得像个题目：够长、含足够中文、不是 UI 文案、不是 DOM 标识。
+
+    这是"叫停"用的：拿不准就别答。上一版把 checkbox-group 当题干喂给 AI，
+    它把六个选项全勾上了 —— 这种错比空着更糟，因为看上去程序很笃定。
+    """
+    t = (text or '').strip()
+    if len(t) < 6:
+        return False
+    if DOM_ID_RE.match(t):
+        return False
+    if UI_NOISE_RE.match(t):
+        return False
+    cjk = len(CJK_RE.findall(t))
+    if cjk >= 4 and cjk / max(len(t), 1) >= 0.25:
+        return True
+    # 英文题（大学英语之类）也别一棍子打死：得像个句子 —— 够长、有空格
+    if len(t) >= 15 and ' ' in t:
+        return True
+    return False
+
+
+def merge_option_parts(items, same_row=20, max_dx=420):
+    """
+    智慧树的选项在 UIA 里常被拆成两个节点：
+        (712,547) "A."       ← 只有字母
+        (740,547) "2016年"   ← 内容单独一个节点
+    不合并的话 label 是空的，答案根本没法映射。
+
+    做法：每个纯字母节点，在同一行右侧找最近的文本节点，拼成 "A. 2016年"。
+    点击坐标用【内容节点】的中心，比点字母更容易命中选项。
+    """
+    letters = [it for it in items if LETTER_ONLY_RE.match(it['text'])]
+    if not letters:
+        return items                      # 本来就是完整的，不用处理
+
+    consumed = set()                      # 被当成内容合并掉的节点
+    merged = []
+
+    for L in letters:
+        m = LETTER_ONLY_RE.match(L['text'])
+        letter = m.group(1).upper()
+        cands = [
+            it for it in items
+            if it is not L
+            and id(it) not in consumed
+            and abs(it['y'] - L['y']) <= same_row          # 同一行
+            and 0 < it['x'] - L['x'] <= max_dx             # 在右侧不远处
+            and not LETTER_ONLY_RE.match(it['text'])       # 不是另一个字母节点
+            and not QTYPE_LINE_RE.match(it['text'].strip())
+        ]
+        if not cands:
+            continue
+        cands.sort(key=lambda it: it['x'])
+        content = cands[0]
+        consumed.add(id(content))
+        merged.append({
+            'text': f"{letter}. {content['text']}",
+            'cls': 'MergedOption',
+            'x': L['x'], 'y': L['y'],
+            'w': content['x'] + content['w'] - L['x'],
+            'h': max(L['h'], content['h']),
+            'cx': content['cx'], 'cy': content['cy'],
+        })
+
+    out = [it for it in items
+           if id(it) not in consumed and not LETTER_ONLY_RE.match(it['text'])]
+
+    # 容器节点去重：Element-UI 之类的行容器会把自己的无障碍名字拼成
+    # "A.人民安全"，和上面拼出来的 MergedOption 重复；它的宽度是整行，
+    # 用它的中心点去点会落到选项文字右边的空白处（点了没反应）。
+    if merged:
+        rows = [(m['text'][:1].upper(), m['y']) for m in merged]
+
+        def _container_dup(it):
+            if it['cls'] not in CONTAINER_CLS:
+                return False
+            mm = OPT_RE.match(it['text'])
+            if not mm:
+                return False
+            letter = mm.group(1).upper()
+            return any(letter == l and abs(it['y'] - y) <= same_row * 2
+                       for l, y in rows)
+
+        out = [it for it in out if not _container_dup(it)]
+
+    out.extend(merged)
+    return out
+
+
+def group_questions(items, row_gap=120, stem_max_gap=420):
+    """
+    把扁平文本按坐标重建成题目。
+    row_gap:       同组选项之间的最大纵向间距
+    stem_max_gap:  题干与首个选项之间的最大纵向间距
+    """
+    # 0. 先把被拆开的 "A." / "内容" 合并回来
+    items = merge_option_parts(items)
+
+    # 1. 收集选项候选（"A. xxx"）
+    opts = []
+    for it in items:
+        m = OPT_RE.match(it['text'])
+        if not m:
+            continue
+        letter = m.group(1).upper()
+        label = m.group(2).strip()
+        if len(it['text']) > 400:      # 太长的不像选项
+            continue
+        opts.append({
+            'letter': letter, 'label': label,
+            'x': it['x'], 'y': it['y'], 'h': it['h'], 'w': it['w'],
+            'cx': it['cx'], 'cy': it['cy'],
+        })
+
+    if not opts:
+        # 页面上的选项没有 "A. xxx" 字母前缀（实测：智慧树考试页用的是
+        # RadioButtonControl + 纯文本「对 / 错」），走另一条路
+        return _fallback_questions(items)
+
+    # 2. 按 y 排序并分组
+    opts.sort(key=lambda o: (o['y'], o['x']))
+    groups, cur = [], []
+    for o in opts:
+        if cur and (o['y'] - cur[-1]['y'] > row_gap or o['letter'] == 'A'):
+            if cur:
+                groups.append(cur)
+            cur = [o]
+        else:
+            cur.append(o)
+    if cur:
+        groups.append(cur)
+
+    # 3. 每组找题干
+    questions = []
+    for g in groups:
+        if len(g) < 2:
+            continue
+        first_y = g[0]['y']
+        # 组内去重：同一 letter 可能同时存在"容器节点"和"精确文本节点"，
+        # 取宽度最小的那个 —— 它的中心点最贴近真实文字，点了才真的命中。
+        by_letter = {}
+        for o in g:
+            prev = by_letter.get(o['letter'])
+            if prev is None or o['w'] < prev['w']:
+                by_letter[o['letter']] = o
+        g = sorted(by_letter.values(), key=lambda o: o['letter'])
+
+        # 候选题干：在选项上方、距离合理、较长、不是选项
+        # 必须排掉容器节点和 DOM 标识 —— 否则 "checkbox-group" 会被当题干
+        cands = [
+            it for it in items
+            if it['y'] < first_y - 4
+            and first_y - it['y'] < stem_max_gap
+            and len(it['text']) > 6
+            and it['cls'] not in CONTAINER_CLS
+            and not DOM_ID_RE.match(it['text'].strip())
+            and not OPT_RE.match(it['text'])
+            and not QTYPE_RE.fullmatch(it['text'].strip())
+        ]
+        cands.sort(key=lambda it: it['y'])
+
+        stem = ''
+        if cands:
+            # 从最近的一行开始，跳过纯题型/分值行（"1.【单选题】（2分）"），
+            # 否则题号会混进题干，污染 AI 提示词和题库 key
+            usable = [it for it in cands if not QTYPE_LINE_RE.match(it['text'].strip())]
+            if usable:
+                closest = usable[-1]
+                stem = closest['text']
+                idx = usable.index(closest)
+                # 题干常被 UIA 拆成多行：往上拼到足够长
+                for j in range(idx - 1, -1, -1):
+                    prev = usable[j]
+                    if QTYPE_LINE_RE.match(prev['text'].strip()):
+                        break
+                    if closest['y'] - prev['y'] < 40 and len(stem) < 40:
+                        stem = prev['text'] + ' ' + stem
+                    else:
+                        break
+
+        if len(stem) < 5:
+            continue
+
+        # 题型
+        qtype = 'single'
+        head = stem
+        # 用组上方最近的题型标记
+        type_marks = [it for it in items
+                      if first_y - it['y'] < stem_max_gap and it['y'] < first_y
+                      and QTYPE_RE.search(it['text']) and len(it['text']) < 40]
+        if type_marks:
+            type_marks.sort(key=lambda it: it['y'])
+            head = type_marks[-1]['text'] + ' ' + stem
+        if '多选' in head:
+            qtype = 'multi'
+        elif '判断' in head:
+            qtype = 'judge'
+        elif '填空' in head:
+            qtype = 'blank'
+        elif len(g) == 2 and all(JUDGE_T.match(o['label']) or JUDGE_F.match(o['label']) for o in g):
+            qtype = 'judge'
+
+        # 清掉题干开头的题号 / 分值 / 题型标记
+        clean_stem = _clean_stem(stem)
+
+        # 最后一道闸：题干读歪了就整题丢掉。
+        # 宁可空着（0 分），也不要把垃圾喂给 AI 换一个"自信的错答案"。
+        if not looks_like_real_stem(clean_stem):
+            continue
+
+        questions.append({
+            'stem': clean_stem.strip(),
+            'key': norm(clean_stem),
+            'type': qtype,
+            'options': g,
+            'top': g[0]['y'],
+        })
+
+    questions.sort(key=lambda q: q['top'])
+    return questions
+
+
+# ══════════════════════════════════════════════════════════════════
+#  没有 "A. xxx" 字母前缀的选项（智慧树考试页实测就是这样）
+# ══════════════════════════════════════════════════════════════════
+OPTION_CTRL_PREFIX = ('RadioButton', 'CheckBox')
+
+
+def _clean_stem(text):
+    """去掉题干开头的题号 / 分值 / 题型标记。"""
+    s = text
+    s = re.sub(r'^\s*\d+\s*[.、)）]\s*', '', s)                       # "1." "3、"
+    s = re.sub(r'^\s*【\s*(单选|多选|判断|填空)题?\s*】\s*', '', s)      # "【单选题】"
+    s = re.sub(r'^\s*[（(]\s*(单选|多选|判断|填空)题?\s*[)）]\s*', '', s)  # "（单选题）"
+    s = re.sub(r'^\s*[（(]\s*\d+(?:\.\d+)?\s*分\s*[)）]\s*', '', s)     # "（2分）"
+    s = s.replace('（单选题）', '').replace('（多选题）', '')
+    s = s.replace('（判断题）', '').replace('（填空题）', '')
+    return re.sub(r'\s+', ' ', s).strip()
+
+
+def _pick_stem(items, first_opt_y, left_limit, max_gap=520):
+    """
+    从选项上方挑题干：y 最近的、够长的、在左栏的 TextControl。
+
+    left_limit 很重要 —— 页面右侧常挂着答题卡（1..5 的小方块）和
+    "客观题 / 已作答" 之类的状态文案，不划范围会被当成题干。
+    """
+    cands = [
+        it for it in items
+        if it['y'] < first_opt_y - 4
+        and first_opt_y - it['y'] < max_gap
+        and len(it['text']) >= 6
+        and not DOM_ID_RE.match(it['text'].strip())
+        and it['cls'] == 'TextControl'
+        and it['x'] < left_limit
+        and not QTYPE_LINE_RE.match(it['text'].strip())
+    ]
+    if not cands:
+        return ''
+    cands.sort(key=lambda it: (it['y'], it['x']))
+    main = cands[-1]
+    stem = main['text']
+    # 题号常被 UIA 拆成单独节点（"3、" @x=105 / 正文 @x=136），同一行左侧接上
+    left_parts = [
+        it for it in cands
+        if it is not main
+        and abs(it['y'] - main['y']) <= 8
+        and it['x'] + it['w'] <= main['x'] + 8
+    ]
+    left_parts.sort(key=lambda it: it['x'])
+    for it in left_parts:
+        if it['text'] not in stem:
+            stem = it['text'] + ' ' + stem
+    return stem
+
+
+def _pick_qtype_mark(items, first_opt_y, max_gap=320):
+    marks = [
+        it for it in items
+        if it['y'] < first_opt_y
+        and first_opt_y - it['y'] < max_gap
+        and QTYPE_RE.search(it['text'])
+        and len(it['text']) < 40
+    ]
+    if not marks:
+        return ''
+    marks.sort(key=lambda it: it['y'])
+    return marks[-1]['text']
+
+
+def _fallback_questions(items):
+    """
+    选项没有字母前缀时的兜底：
+
+        判断题                        ← 题型标记
+        3、 网络、人工智能…（ ）。      ← 题干（题号常单独一个节点）
+        ○ 对                          ← RadioButtonControl，名字就是"对"
+        ○ 错
+
+    优先用 RadioButton / CheckBox 控件本身（UIA 原生控件，最可靠），
+    按 y 排下来分配 A/B/C/D。这个页面右侧还有答题卡 "1 2 3 4 5"，
+    纯按"短文本"去猜一定会把它们当选项 —— 所以必须有控件才走这里。
+    """
+    ctrls = [it for it in items if it['cls'].startswith(OPTION_CTRL_PREFIX)]
+    if not ctrls:
+        return []
+
+    ctrls.sort(key=lambda it: (it['y'], it['x']))
+    picked, seen = [], set()
+    for c in ctrls:
+        key = (norm(c['text']), round(c['y'] / 12))
+        if key in seen:
+            continue
+        seen.add(key)
+        picked.append(c)
+
+    if len(picked) < 2:
+        return []
+
+    options = []
+    for i, c in enumerate(picked):
+        options.append({
+            'letter': chr(65 + i),
+            'label': norm(c['text'])[:80],
+            'x': c['x'], 'y': c['y'], 'h': c['h'], 'w': c['w'],
+            'cx': c['cx'], 'cy': c['cy'],     # 点圆圈本身最稳
+        })
+
+    first_y = options[0]['y']
+
+    # 题型：题型标记说了算，没有标记就看控件类型
+    has_check = any(c['cls'].startswith('CheckBox') for c in picked)
+    mark = _pick_qtype_mark(items, first_y)
+    if '多选' in mark:
+        qtype = 'multi'
+    elif '判断' in mark:
+        qtype = 'judge'
+    elif '单选' in mark:
+        qtype = 'single'
+    elif has_check:
+        qtype = 'multi'
+    elif len(options) == 2 and all(
+            JUDGE_T.match(o['label']) or JUDGE_F.match(o['label']) for o in options):
+        qtype = 'judge'
+    else:
+        qtype = 'single'
+
+    left_limit = min(o['x'] for o in options) + 400
+    stem = _pick_stem(items, first_y, left_limit)
+    clean = _clean_stem(stem)
+    if not looks_like_real_stem(clean):
+        return []
+
+    return [{
+        'stem': clean,
+        'key': norm(clean),
+        'type': qtype,
+        'options': options,
+        'top': first_y,
+    }]
+
+
+# ══════════════════════════════════════════════════════════════════
+#  答题
+# ══════════════════════════════════════════════════════════════════
+def build_prompt(q, reasoning=False):
+    type_name = {'single': '单选题', 'multi': '多选题',
+                 'judge': '判断题', 'blank': '填空题'}.get(q['type'], '单选题')
+
+    if q['type'] == 'blank':
+        base = f"你在做大学课程的填空题。\n\n题目：{q['stem']}\n\n"
+        if reasoning:
+            return base + ("先简短分析考点，然后最后一行单独写：ANSWER: 答案（多个空用 | 分隔）")
+        return base + ("要求：多个空按顺序用 | 分隔。只输出答案本身，不要解释、不要题号、不要引号。"
+                       "\n无法确定时只输出 UNKNOWN。")
+
+    opts = '\n'.join(f"{o['letter']}. {o['label']}" for o in q['options'])
+    rule = {
+        'multi': ('这是多选题，正确选项通常是 2~4 个，**一般不是全部**。\n'
+                  '不要因为拿不准就把每个选项都选上 —— 全选几乎总是错的。\n'
+                  '输出所有正确选项的字母，连写、不要空格逗号（例如 ABC）。'),
+        # 判断题按语义答，不按字母答 —— 选项顺序可能是 A.对/B.错，也可能反过来
+        'judge': ('这是判断题。若题干说法**正确**，输出 T；若说法**错误**，输出 F。\n'
+                  '注意：不要输出选项字母，因为选项顺序不固定（A 可能是「对」也可能是「错」）。'),
+    }.get(q['type'], '这是单选题。输出唯一正确选项的字母（例如 A）。')
+
+    if reasoning:
+        # 这道题往往考教材的精确表述，让模型先做排除再结论
+        return (f"你在解答一道中国高校思想政治/国家安全教育课程的{type_name}。\n\n"
+                f"题目：{q['stem']}\n\n选项：\n{opts}\n\n{rule}\n\n"
+                f"作答方法：\n"
+                f"1. 抓住题干里的限定词：范围（哪些/不包括）、主体（谁）、时间、因果方向\n"
+                f"2. 逐项核对，警惕偷换概念、扩大或缩小范围、因果倒置、绝对化表述\n"
+                f"3. 对政治类题目，优先选择与官方表述（如《总体国家安全观》原文）一致的选项\n"
+                f"4. 排掉自相矛盾或明显违背常识的选项\n\n"
+                f"用一到两句话说明判断依据，然后最后一行单独输出：\n"
+                f"ANSWER: 答案\n"
+                f"（选择题填字母如 B；判断题填 T 或 F。这一行不能省略，别写别的）")
+
+    return (f"你在解答一道大学课程的{type_name}。\n\n题目：{q['stem']}\n\n选项：\n{opts}\n\n{rule}\n\n"
+            f"严格要求：只输出答案字母，不要任何解释、标点、空格或多余文字。无法确定时只输出 UNKNOWN。")
+
+
+def parse_answer(text):
+    raw = str(text or '').strip()
+    if not raw:
+        return ''
+
+    # 优先解析显式标记（reasoning 模式会输出 "ANSWER: B"）
+    m = re.search(r'ANSWER\s*[:：]\s*([A-H]{1,8}|UNKNOWN|T)', raw, re.I)
+    if m:
+        v = m.group(1).upper()
+        return '' if v == 'UNKNOWN' else v
+
+    if re.search(r'UNKNOWN|无法确定|不确定|无法判断', raw, re.I):
+        return ''
+
+    # 判断题的语义答案：单独一个 T / F
+    bare = raw.strip().strip('.*`"\'').upper()
+    if bare in ('T', 'F'):
+        return bare
+
+    cleaned = re.sub(r'答案|选项|应选|选择', ' ', raw)
+    tokens = [t for t in re.split(r'[^A-Za-z]+', cleaned.upper()) if t]
+    letters = [t for t in tokens if re.fullmatch(r'[A-H]{1,8}', t)]
+    if letters:
+        return letters[-1]
+    if re.search(r'不正确|不对|错误|×|^错', raw):
+        return 'F'
+    if re.search(r'正确|√|^对|^是', raw):
+        return 'T'
+    return ''
+
+
+def vote_winner(votes, order):
+    """多数票胜出；平票时取先出现的那个"""
+    if not votes:
+        return None
+    return max(order, key=lambda k: (votes[k], -order.index(k)))
+
+
+def pick_mappable(votes, order, q):
+    """
+    在一批候选答案里挑一个能真正落到选项上的。
+
+    投票本身不看选项长什么样。实测踩到：一道 5 选项（A-E）题，两次采样
+    分别给出 `T` 和 `ABCDE`，平票取了 T —— 然后 targets_for 找不到 T，
+    整个题被跳过，20% 的分白丢。答案没错，是候选挑错了。
+    """
+    if not votes:
+        return None
+    ranked = sorted(order, key=lambda k: (votes[k], -order.index(k)), reverse=True)
+    for cand in ranked:
+        if targets_for(q, cand):
+            return cand
+    return None
+
+
+class Solver:
+    def __init__(self, cfg, log=print):
+        self.cfg = cfg
+        self.log = log          # GUI 传自己的日志回调进来，print 在无控制台时会丢
+        self.bank = {}
+        self.cache = {}
+        self.stats = {'bank': 0, 'ai': 0, 'miss': 0, 'unmap': 0}
+        path = resolve_side_file(cfg.get('bank_path'), 'bank.json')
+        if path and os.path.exists(path):
+            try:
+                with open(path, 'r', encoding='utf-8') as f:
+                    raw = json.load(f)
+                self.bank = {norm(k): v for k, v in raw.items()}
+            except Exception as e:
+                self.log(f'⚠ 题库载入失败: {e}')
+
+    def solve(self, q):
+        k = q['key']
+        # 1. 缓存
+        if k in self.cache:
+            return self.cache[k], 'cache'
+        # 2. 题库
+        if k in self.bank:
+            self.stats['bank'] += 1
+            self.cache[k] = self.bank[k]
+            return self.bank[k], '题库'
+        # 3. 模糊
+        if len(k) >= 24:
+            head = k[:24]
+            for bk, bv in self.bank.items():
+                if bk.startswith(head):
+                    self.stats['bank'] += 1
+                    self.cache[k] = bv
+                    return bv, '题库(模糊)'
+        # 4. AI（配好了才调 —— 首次启动向导没走完时这里直接跳过）
+        if self.cfg['ai'].get('enabled') and not needs_ai_setup(self.cfg):
+            a, votes = self._ask_ai_voted(q)
+            if a:
+                self.stats['ai'] += 1
+                self.cache[k] = a
+                self._log(q, a, votes)
+
+                # 采样分歧：这题本身就可能有两种说法，值得人工看一眼
+                if len(votes) > 1:
+                    detail = ' / '.join(f'{v}×{n}' for v, n in votes.items())
+                    self.log(f'    ⚠ 采样不一致（{detail}）→ 取 {a}')
+
+                # 多选题答成全选，几乎一定是题干没读对（实测过一次，稳错）
+                every = ''.join(o['letter'] for o in q['options'])
+                if q['type'] == 'multi' and len(every) >= 3 and a == every:
+                    self.log(f'    ⚠ 多选题答成了全选 {a} —— 大概率题干读歪了，这题建议人工核对')
+                return a, 'AI'
+        self.stats['miss'] += 1
+        return None, '未命中'
+
+    def _ask_ai(self, q, temperature=0, reasoning=False):
+        ai = self.cfg['ai']
+        url, key, model = ai_endpoint(self.cfg)
+        if not url:
+            self.log('    ⚠ 没配置 AI 接口地址（config.json → ai.base_url / ai.relay_url）')
+            return None
+        body = {
+            'model': model,
+            'messages': [
+                {'role': 'system',
+                 'content': '你是严谨的答题引擎。严格按要求的格式输出，答案必须落在 ANSWER 行。'},
+                {'role': 'user', 'content': build_prompt(q, reasoning=reasoning)},
+            ],
+            'temperature': temperature,
+            'max_tokens': 220 if reasoning else 32,
+            'stream': False,
+        }
+        headers = {'Content-Type': 'application/json'}
+        if key:                      # author 模式没有 key，中转在服务端注入
+            headers['Authorization'] = f'Bearer {key}'
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode('utf-8'),
+            headers=headers,
+            method='POST',
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=ai.get('timeout', 25)) as r:
+                j = json.loads(r.read().decode('utf-8'))
+            content = j['choices'][0]['message']['content']
+            self.last_raw = content
+            return parse_answer(content)
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode('utf-8', 'ignore')[:200]
+            if e.code == 402:
+                self.log('    ⛔ 额度用完了 —— 这个码的次数已经花完')
+                self.log('       买新码，或者在向导里改成"用我自己的 key"')
+                self.quota_exhausted = True
+            elif e.code == 401:
+                self.log(f'    ⛔ 额度码无效（401）：检查有没有抄错')
+            elif e.code == 503:
+                self.log('    ⛔ 中转全站今日额度用完了，明天再试或用自己的 key')
+            else:
+                self.log(f'    ⚠ AI HTTP {e.code}: {detail[:160]}')
+        except Exception as e:
+            self.log(f'    ⚠ AI 失败: {e}')
+        return None
+
+    def _ask_ai_voted(self, q):
+        """
+        自洽采样：同一题问 N 次，取多数票。
+        N=1 时退化为普通单次调用（temperature=0）。
+        """
+        ai = self.cfg['ai']
+        samples = max(1, int(ai.get('samples', 1) or 1))
+        reasoning = bool(ai.get('reasoning', False))
+        temp = float(ai.get('sample_temperature', 0.7)) if samples > 1 else 0
+
+        votes, order = {}, []
+        for _ in range(samples):
+            a = self._ask_ai(q, temperature=temp, reasoning=reasoning)
+            if a:
+                if a not in votes:
+                    votes[a] = 0
+                    order.append(a)
+                votes[a] += 1
+            if samples == 1:
+                break
+        if not votes:
+            return None, {}
+
+        win = vote_winner(votes, order)
+        # 投票只看票数，不管这个答案能不能落到选项上。
+        # 实测：一道 5 选项题两次采样给出 T 和 ABCDE，平票取了 T ——
+        # targets_for 找不到 T，这题直接放弃，白丢一题的分。
+        # 答案本身没错，是"取哪个候选"没考虑能不能点。
+        alt = pick_mappable(votes, order, q)
+        if alt and alt != win:
+            self.log(f'    ↻ 投票首选 {win} 落不到选项上，改用 {alt}')
+            win = alt
+        return win, votes
+
+    def _log(self, q, ans, votes):
+        """记录每题的作答结果，方便事后核对哪题错了"""
+        try:
+            rec = {
+                'time': time.strftime('%Y-%m-%d %H:%M:%S'),
+                'type': q['type'],
+                'stem': q['stem'],
+                'options': [f"{o['letter']}. {o['label']}" for o in q['options']],
+                'answer': ans,
+                'votes': votes,
+            }
+            with open(os.path.join(app_dir(), 'ai_log.jsonl'), 'a', encoding='utf-8') as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + '\n')
+        except Exception:
+            pass
+
+
+# ══════════════════════════════════════════════════════════════════
+#  映射答案 → 要点的选项
+# ══════════════════════════════════════════════════════════════════
+def targets_for(q, ans):
+    a = str(ans).strip()
+    if q['type'] == 'judge':
+        up = a.upper()
+        T = ['T', 'TRUE', '正确', '对', '√', 'A', '是', 'Y']
+        F = ['F', 'FALSE', '错误', '错', '×', 'B', '否', 'N']
+        want_t, want_f = up in T, up in F
+        if not want_t and not want_f:
+            return []
+        out = []
+        for o in q['options']:
+            lb = o['label'].strip()
+            if want_t and JUDGE_T.match(lb):
+                out.append(o)
+            if want_f and JUDGE_F.match(lb):
+                out.append(o)
+        return out
+
+    letters = re.sub(r'[^A-Ha-h]', '', a).upper()
+    if not letters:
+        return []
+    return [o for o in q['options'] if o['letter'] in letters]
+
+
+# ══════════════════════════════════════════════════════════════════
+#  点击
+# ══════════════════════════════════════════════════════════════════
+SPI_GETWORKAREA = 0x0030
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [('left', ctypes.c_long), ('top', ctypes.c_long),
+                ('right', ctypes.c_long), ('bottom', ctypes.c_long)]
+
+
+def work_area():
+    """
+    桌面工作区 (left, top, right, bottom)，已扣掉任务栏。
+
+    注意：任务栏设成【自动隐藏】时，SPI_GETWORKAREA 返回的还是整块屏幕，
+    这条信息就不可信了 —— 真正的坑在 taskbar_band()。
+    """
+    r = _RECT()
+    if not ctypes.windll.user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(r), 0):
+        return None
+    return (r.left, r.top, r.right, r.bottom)
+
+
+def taskbar_band():
+    """
+    返回任务栏实际会盖住/弹出时盖住的屏幕纵向区间 (y_top, y_bottom)，没有就 None。
+
+    为什么要单独算：任务栏是自动隐藏的，鼠标一移到屏幕最底下它就会弹出来。
+    如果目标控件的 y 正好落在那一条里，pyautogui 先移动光标 → 任务栏弹起 →
+    点击落在任务栏上。页面收不到点击，但光标和坐标都是对的，表现就是
+    "程序对着同一题无限重复点"。
+    """
+    u = ctypes.windll.user32
+    hwnd = u.FindWindowW('Shell_TrayWnd', None)
+    if not hwnd:
+        return None
+    r = _RECT()
+    if not u.GetWindowRect(hwnd, ctypes.byref(r)):
+        return None
+    sh = u.GetSystemMetrics(1)
+    top, h = r.top, r.bottom - r.top
+    if h <= 0 or h > sh // 3:
+        return None
+    if top >= sh - 2:        # 自动隐藏：窗口停在屏幕外，touch 底边才弹出
+        top = sh - h
+    if top <= 0:             # 竖向任务栏，本程序不处理
+        return None
+    return (top, sh)
+
+
+def in_dead_zone(y, margin=4):
+    """y 是否落在"任务栏会盖住"的那条死区里。"""
+    band = taskbar_band()
+    if band:
+        return y >= band[0] - margin
+    wa = work_area()
+    if wa:
+        return y > wa[3] - margin
+    return False
+
+
+def screen_size():
+    try:
+        u = ctypes.windll.user32
+        return u.GetSystemMetrics(0), u.GetSystemMetrics(1)
+    except Exception:
+        return 1920, 1080
+
+
+def on_screen(x, y):
+    """
+    坐标是否真的落在屏幕上。
+
+    页面上被滚动到视口外的元素，UIA 会报一个超出屏幕的 y（实测 y=2220，
+    而屏幕只有 1080 高）。这时候鼠标点下去要么打不到，要么被 pyautogui
+    clamp 到屏幕边缘 —— 点错地方。
+    """
+    sw, sh = screen_size()
+    return 0 <= x < sw and 0 <= y < sh
+
+
+def find_control(reader, text, prefer=('RadioButton', 'CheckBox', 'Button')):
+    """按名字找控件，优先可点的原生控件（RadioButton/CheckBox/Button）。"""
+    fallback = None
+    try:
+        for ctrl, _d in auto.WalkControl(reader.doc, maxDepth=40):
+            try:
+                if norm(ctrl.Name) != text:
+                    continue
+                if any(ctrl.ControlTypeName.startswith(p) for p in prefer):
+                    return ctrl
+                if fallback is None:
+                    fallback = ctrl
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return fallback
+
+
+def uia_activate(ctrl):
+    """用 UIA 直接激活一个控件（不经过鼠标）。返回用了哪种方式，失败返回空串。"""
+    if ctrl is None:
+        return ''
+    for attr, call in (('GetSelectionItemPattern', 'Select'),
+                       ('GetTogglePattern', 'Toggle'),
+                       ('GetInvokePattern', 'Invoke')):
+        try:
+            getattr(ctrl, attr)().__getattribute__(call)()
+            return attr.replace('Get', '').replace('Pattern', '').lower()
+        except Exception:
+            continue
+    try:
+        ctrl.Click(simulateMove=False)
+        return 'click'
+    except Exception:
+        return ''
+
+
+def find_button(reader, text):
+    """兼容保留：现在统一走 find_control()（能找 RadioButton/CheckBox/Button）。"""
+    return find_control(reader, text, prefer=('Button',))
+
+
+def _stem_similarity(a, b):
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    if a[:40] == b[:40]:
+        return 0.95
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def locate_options_now(reader, q, threshold=0.72):
+    """
+    点之前重新读一次页面，找出"同一道题"各个选项【当前】的坐标。
+
+    为什么需要：读完到点击之间隔着一次 AI 请求（最长 25s），这期间页面
+    可能滚动、重排、弹窗，缓存的 cx/cy 就过期了。坐标本来就不是固定的 ——
+    换个科目、题干长短不同、页面滚过一屏，位置全都会变。
+
+    返回 {letter: (cx, cy)}；认不出这道题就返回 {}（调用方据此跳过，不乱点）。
+    """
+    try:
+        live = group_questions(reader.read())
+    except Exception:
+        return {}
+    if not live:
+        return {}
+
+    want = q.get('key') or q.get('stem', '')
+    best, best_score = None, 0.0
+    for cand in live:
+        s = _stem_similarity(want, cand.get('key') or cand.get('stem', ''))
+        if s > best_score:
+            best, best_score = cand, s
+    if best is None or best_score < threshold:
+        return {}
+
+    return {o['letter']: (o['cx'], o['cy']) for o in best['options']}
+
+
+class Clicker:
+    def __init__(self, cfg):
+        self.cfg = cfg
+    def click(self, x, y):
+        if self.cfg.get('smooth_move', True):
+            # 平滑移动，更像人操作
+            pyautogui.moveTo(x, y, duration=random.uniform(0.12, 0.28),
+                             tween=pyautogui.easeOutQuad)
+        else:
+            pyautogui.moveTo(x, y)
+        time.sleep(random.uniform(0.05, 0.12))
+        pyautogui.click()
+
+    def click_option(self, opt):
+        x = opt['cx'] + self.cfg.get('click_offset_x', 0)
+        y = opt['cy']
+        self.click(x, y)
+
+    def hover(self, x, y, settle=0.45):
+        """
+        把鼠标移过去但不点。
+        知识点方框的「提升掌握度」是 element-ui 的悬浮提示，
+        只移动不点击也能出来；有些情况下它反而是点出来的。
+        """
+        if self.cfg.get('smooth_move', True):
+            pyautogui.moveTo(x, y, duration=random.uniform(0.12, 0.26),
+                             tween=pyautogui.easeOutQuad)
+        else:
+            pyautogui.moveTo(x, y)
+        time.sleep(settle)
+
+
+# ══════════════════════════════════════════════════════════════════
+#  主流程
+# ══════════════════════════════════════════════════════════════════
+def probe_mode(cfg, log=print):
+    """扫描当前页面并把看到的东西念出来。返回识别到的题数。"""
+    reader = ScreenReader(cfg['browser_keyword'])
+    if not reader.connect():
+        log('❌ 没找到浏览器或页面内容')
+        return 0
+    log(f'✅ 已连接: {(reader.win.Name or "").replace(chr(0x200b), "")[:70]}')
+    items = reader.read()
+    log(f'读到 {len(items)} 个文本节点')
+
+    if looks_like_mastery(items):
+        lists = reader.read_lists()
+        tiles = read_mastery_grid(reader, log=log)
+        log(f'===== 这是知识点掌握度页：{len(lists)} 个列表，识别到 {len(tiles)} 个方框 =====')
+        for lst in lists[:6]:
+            log(f'  list[{lst["chapter"] or "?"}] → {len(lst["items"])} 项')
+        if len(lists) > 6:
+            log(f'  … 其余 {len(lists) - 6} 个列表略')
+        for t in tiles[:24]:
+            log(f'  [{t["index"]+1:3d}] {t["chapter"] or "?"} · {t["name"]}  @({t["cx"]},{t["cy"]})')
+        if len(tiles) > 24:
+            log(f'  … 其余 {len(tiles) - 24} 个略')
+        if not tiles:
+            log('⚠ 一个方框都没认出来 —— 多半是 read_lists 拿不到 ListItem（页面结构变了）')
+        return len(tiles)
+
+    if not looks_like_exam(items):
+        log('⚠ 这页没有作业/考试的特征文本（提交作业 / 下一题 / 总题数 …），下面的识别结果别当真')
+
+    qs = group_questions(items)
+    log(f'===== 识别到 {len(qs)} 道题 =====')
+    for i, q in enumerate(qs, 1):
+        log(f'[{i}] 题型={q["type"]}  题干: {q["stem"][:70]}')
+        for o in q['options']:
+            log(f'     {o["letter"]}. {o["label"][:56]}    @({o["cx"]},{o["cy"]})')
+        # 四个选项的 x 本该相同。不一致说明抓到了整行宽的容器节点，
+        # 点击会落到选项文字右边的空白处 —— 点了没反应那种。
+        xs = sorted({o['cx'] for o in q['options']})
+        if len(xs) > 1:
+            log(f'  ⚠ 选项 x 不一致: {xs} —— 点击大概率点空，先别开"开始"')
+
+    if not qs:
+        log('前 40 个文本节点（排查用）:')
+        for it in items[:40]:
+            log(f'  ({it["x"]:5d},{it["y"]:5d}) [{it["cls"]:<18s}] {it["text"][:62]}')
+    return len(qs)
+
+
+def sleep_interruptible(seconds, should_stop=None, step=0.1):
+    """分片 sleep，能被「停止」打断。返回 False 表示中途被叫停。"""
+    remain = max(0.0, seconds)
+    while remain > 0:
+        if should_stop and should_stop():
+            return False
+        d = min(step, remain)
+        time.sleep(d)
+        remain -= d
+    return not (should_stop and should_stop())
+
+
+def run_loop(cfg, once=False, should_stop=None, log=print):
+    """
+    答题主循环 —— 命令行和 GUI 共用同一份。
+
+    should_stop: 无参函数，返回 True 就尽快收手（GUI 的「停止」按钮）
+    log:         一行一条的回调（GUI 把它接到日志窗）
+    返回:        统计 dict
+    """
+    stop = should_stop or (lambda: False)
+    empty = {'bank': 0, 'ai': 0, 'miss': 0, 'rounds': 0, 'stopped': False}
+
+    reader = ScreenReader(cfg['browser_keyword'])
+    if not reader.connect():
+        log('❌ 连不上浏览器页面')
+        return empty
+
+    solver = Solver(cfg, log=log)
+    clicker = Clicker(cfg)
+
+    log(f'✅ 已连接 | 题库 {len(solver.bank)} 条 | AI {"开" if cfg["ai"]["enabled"] else "关"} '
+        f'| {"干跑" if cfg["dry_run"] else "实点"}')
+
+    # 安全闸：页面里必须有作业/考试的特征文本，否则不点。
+    # 理由是识别器是启发式的 —— 换到聊天窗口、文档页上它照样能"认出"几道题，
+    # 然后鼠标就会往那些地方点下去。
+    if not looks_like_exam(reader.read()):
+        log('⚠ 这个页面不像作业/考试页（没有"提交作业/下一题/总题数"这类特征）')
+        if not cfg['dry_run']:
+            log('✗ 实点模式已拒绝执行 —— 先切到题目页再点「扫描」确认')
+            return empty
+        log('  干跑继续，但下面识别出来的东西大概率是假题目')
+
+    if not cfg['dry_run']:
+        reader.activate()
+        time.sleep(0.4)
+
+    round_no = 0
+    last_sig, same_rounds = None, 0
+    stopped = False
+
+    while True:
+        if stop():
+            log('⏹ 已停止')
+            stopped = True
+            break
+
+        round_no += 1
+        items = reader.read()
+        qs = group_questions(items)
+        if not qs:
+            log(f'第{round_no}轮: 本屏没有识别到题目，结束')
+            break
+
+        # 翻页是否真的生效？同一批题又出现 = 点「下一题」没反应。
+        # 这就是"最后一题"的判据 —— 比看按钮颜色靠谱：实测最后一题时
+        # 「下一题」按钮只有文字变灰，UIA 的 IsEnabled 仍然是 True。
+        sig = tuple(q['key'][:80] for q in qs)
+        if sig == last_sig:
+            same_rounds += 1
+            if same_rounds >= 1:
+                log('⚠ 点「下一题」后题目没变 —— 判定已经到最后一题')
+                if cfg.get('auto_submit') and not cfg['dry_run']:
+                    log('  3 秒后自动提交（按 Esc 或点「停止」可以取消）')
+                    if not sleep_interruptible(3.0, stop):
+                        log('⏹ 提交已取消')
+                        stopped = True
+                        break
+                    if submit_quiz(reader, clicker, log=log, should_stop=stop):
+                        log('  ✅ 已提交')
+                    else:
+                        log('  ✗ 提交没走完，请你手动确认一下')
+                elif cfg['dry_run']:
+                    log('  （干跑模式，不会提交）')
+                else:
+                    log('  （auto_submit 没开，停在这里；要自动提交在 config.json 里写 "auto_submit": true）')
+                break
+        else:
+            same_rounds = 0
+            last_sig = sig
+
+        log(f'─── 第 {round_no} 轮：{len(qs)} 题 ───')
+        answered, stopped = answer_page(reader, clicker, solver, cfg, qs, stop, log)
+        log(f'  本轮作答 {answered}/{len(qs)}')
+        if stopped:
+            break
+        if cfg['dry_run'] or once:
+            break
+
+        # 翻页
+        next_btn = find_next_button(items)
+        if not next_btn:
+            log('没有可用的"下一题/下一页"按钮，结束')
+            break
+        log(f'  → 点"下一题" ({next_btn["cx"]},{next_btn["cy"]})')
+        if not click_item(reader, clicker, next_btn, log):
+            break
+        if not sleep_interruptible(1.6, stop):
+            log('⏹ 已停止')
+            stopped = True
+            break
+
+    stats = {'bank': solver.stats['bank'], 'ai': solver.stats['ai'],
+             'miss': solver.stats['miss'], 'rounds': round_no, 'stopped': stopped}
+    log(f'合计: 题库 {stats["bank"]} · AI {stats["ai"]} · 未命中 {stats["miss"]}'
+        + ('' if not stopped else ' · 被手动停止'))
+    return stats
+
+
+def run_mode(cfg, once=False, limit=None, should_stop=None):
+    """按 config 里的 mode 分发。"""
+    mode = (cfg.get('mode') or 'exam').strip().lower()
+    if mode in ('mastery', 'kp', '掌握度'):
+        return run_mastery_loop(cfg, should_stop=should_stop, limit=limit)
+    return run_loop(cfg, once=once, should_stop=should_stop)
+
+
+def find_next_button(items):
+    pat = re.compile(r'^\s*(下一题|下一页|继续|下一页\s*>|>\s*)$')
+    cands = [it for it in items if pat.match(it['text']) and it['w'] > 30]
+    if not cands:
+        return None
+    # 有 enabled 的优先；全 disabled 说明真到最后一题了
+    for it in cands:
+        if it.get('enabled', True):
+            return it
+    return None
+
+
+# ══════════════════════════════════════════════════════════════════
+#  提交
+# ══════════════════════════════════════════════════════════════════
+SUBMIT_BTN_RE = re.compile(r'^\s*(提交|交卷|提交试卷|提交作业|交卷并查看.*|提交并查看.*)\s*$')
+CONFIRM_BTN_RE = re.compile(r'^\s*(确定|确认|是|继续|提交|好的|ok)\s*$', re.I)
+
+
+def find_submit_button(items):
+    """页面上的「提交 / 交卷」按钮。优先 enabled 的，其次最靠上的那个。"""
+    cands = [it for it in items
+             if SUBMIT_BTN_RE.match(it['text'].strip()) and it['w'] > 20]
+    if not cands:
+        return None
+    cands.sort(key=lambda it: (not it.get('enabled', True), it['y'], it['x']))
+    return cands[0]
+
+
+def click_item(reader, clicker, it, log=print):
+    """
+    点页面上的一个元素。
+
+    三种情况要绕开鼠标：
+      · 坐标在屏幕外（元素被滚到视口外，UIA 报了个超出屏幕的 y）
+      · 落在任务栏死区（鼠标点会打到任务栏上）
+      · 找不到对应控件就跳过，不硬点
+    """
+    text = it['text'].strip()
+    x, y = it['cx'], it['cy']
+
+    why = ''
+    if not on_screen(x, y):
+        why = '坐标在屏幕外'
+    elif in_dead_zone(y):
+        why = '落在任务栏死区'
+
+    if why:
+        log(f'  ⚠ ({x},{y}) {why}，改用 UIA 激活「{text}」')
+        ctrl = find_control(reader, text)
+        how = uia_activate(ctrl)
+        if how:
+            log(f'     UIA {how} 成功')
+            time.sleep(0.25)
+            return True
+        log(f'  ✗ UIA 也激活不了「{text}」，跳过')
+        return False
+
+    clicker.click(x, y)
+    return True
+
+
+def submit_quiz(reader, clicker, log=print, should_stop=None, confirm_wait=1.5):
+    """
+    点「提交」，再在二次确认弹窗里点「确定」。
+
+    提交是不可逆的，调用方必须先把"用户确实要提交"这件事确认好
+    （config 里的 auto_submit，或者界面上的确认框）。
+    """
+    stop = should_stop or (lambda: False)
+
+    items = reader.read()
+    btn = find_submit_button(items)
+    if not btn:
+        log('  ✗ 页面上找不到「提交/交卷」按钮，没有提交')
+        return False
+
+    log(f'  → 点「{btn["text"].strip()}」 ({btn["cx"]},{btn["cy"]})')
+    if not click_item(reader, clicker, btn, log):
+        return False
+
+    if not sleep_interruptible(confirm_wait, stop):
+        log('  ⏹ 提交过程中被停止')
+        return False
+
+    # 二次确认弹窗
+    items2 = reader.read()
+    confirms = [
+        it for it in items2
+        if CONFIRM_BTN_RE.match(it['text'].strip())
+        and it['w'] > 20
+        and not (abs(it['cx'] - btn['cx']) < 8 and abs(it['cy'] - btn['cy']) < 8)
+    ]
+    if not confirms:
+        log('  ⚠ 没看到二次确认弹窗（可能已经直接提交了，或者弹窗结构不认）')
+        return True
+
+    confirms.sort(key=lambda it: it['y'])
+    c = confirms[-1]          # 弹窗一般在最上层、更靠下
+    log(f'  → 弹窗点「{c["text"].strip()}」 ({c["cx"]},{c["cy"]})')
+    click_item(reader, clicker, c, log)
+    return True
+
+
+# ══════════════════════════════════════════════════════════════════
+#  知识点掌握度模式
+#
+#  页面结构（实测，国家安全教育 · 114 个知识点）：
+#
+#    heading "政治安全"                     ← 章节
+#    list
+#      listitem > button "政治安全的内涵"    ← 方框（一个知识点）
+#      listitem > button "政治安全的重要性"
+#    ...
+#
+#  点一个方框 → 悬浮框 "XX 掌握度：NN% 提升掌握度"
+#  点「提升掌握度」→ 跳到 /exam?name=..&knowledgeId=..&idStr=..
+#  → 一张独立小测（5 题，答题卡 1..5，上一题/下一题/提交）
+#  → 提交 → 这页**没有返回按钮**，只能浏览器后退回到方框列表 → 下一个
+# ══════════════════════════════════════════════════════════════════
+
+# 方框名单里绝不该出现的词（图例、统计、标题）
+KP_BLOCKLIST = re.compile(
+    r'知识点总数|平均掌握度|掌握度热力图|薄弱点|遗漏点|免考|掌握较好|掌握一般'
+    r'|基本信息|AI助教|本课程知识点|已作答|未作答|答题卡|客观题'
+)
+
+
+def looks_like_kp_name(text):
+    """这行字像不像一个知识点名，而不是图例/统计数字/课件文件名。"""
+    t = (text or '').strip()
+    if not (3 <= len(t) <= 40):
+        return False
+    if KP_BLOCKLIST.search(t):
+        return False
+    if re.fullmatch(r'[\d\s%.]+', t):
+        return False
+    # 课件列表也挂在 list 上（实测冒出过「政治安全260721.pptx」），
+    # 按扩展名挡掉，别把它当知识点去点
+    if re.search(r'\.(pptx?|docx?|pdf|xlsx?|mp4|zip|rar)$', t, re.I):
+        return False
+    cjk = sum(1 for ch in t if '\u4e00' <= ch <= '\u9fff')
+    return cjk >= 2
+
+
+def read_mastery_grid(reader, log=print):
+    """
+    读出所有知识点方框（按页面顺序，带章节）。
+
+    走 ListControl → ListItemControl 的层级，不靠扁平文本猜：
+    扁平读法会把「掌握较好 100-80(含)」「遗漏点 0」这些图例、
+    以及章节名一起当成方框，点下去就是点空白。
+
+    两个坑（都实测踩过）：
+      · 课件列表也挂在 list 上，会冒出「政治安全260721.pptx」→ 按扩展名 + 尺寸挡
+      · **同一个知识点在页面上出现两次**：网格里的方框(126x126)，
+        和下面 AI 助教总结里的卡片(211x157)。去重时必须留方框那份，
+        否则拿到的是卡片坐标，点不到、也读不到色。
+    """
+    raw = []
+    for lst in reader.read_lists():
+        chapter = (lst.get('chapter') or '').strip()
+        for it in lst.get('items') or []:
+            if not looks_like_kp_name(it['name']):
+                continue
+            # 方框大致是正方形；课件条目是长条形
+            if not (70 <= it['w'] <= 240 and 70 <= it['h'] <= 240):
+                continue
+            rec = dict(it)
+            # click_item 认的是 'text'，read_lists 给的是 'name'
+            rec['text'] = it['name']
+            rec['chapter'] = chapter
+            raw.append(rec)
+
+    if not raw:
+        return []
+
+    # 用众数尺寸当"方框尺寸"，只保留这一种 —— 卡片和方框的高度差得很明显
+    sizes = {}
+    for r in raw:
+        key = (round(r['w'] / 10.0) * 10, round(r['h'] / 10.0) * 10)
+        sizes[key] = sizes.get(key, 0) + 1
+    tw, th = max(sizes, key=lambda k: sizes[k])
+    keep = [r for r in raw if abs(r['w'] - tw) <= 12 and abs(r['h'] - th) <= 12]
+
+    tiles, seen = [], set()
+    for r in keep:
+        if r['name'] in seen:
+            continue
+        seen.add(r['name'])
+        r['index'] = len(tiles)
+        tiles.append(r)
+    return tiles
+
+
+# ── 方框颜色 = 掌握度分档 ────────────────────────────────────────
+#
+# 实测色值（从实际页面的截图量的）：
+#   绿    #8CE5A2  (140,229,162)   掌握较好 100-80     ≈ 全对
+#   橙    #FFCB66  (255,203,102)   掌握一般  80-60
+#   粉红  #FFA2A2  (255,162,162)   薄弱点    60-0
+#   灰/白 ~ 底色，饱和度极低        遗漏点    0（没做过）
+#   免考  另一个颜色，暂归 'other'
+#
+# 判据用**色相**而不是绝对 RGB：换主题、换显示器色温、开夜间模式都还能分对。
+# UIA 只给矩形不给颜色，所以只能读像素。
+#
+# 采样点避开中心 —— 方框是 126x126，中心正好是两行标题，
+# 只读中心会把绿方框读成白色（或者干脆读到黑字）。
+TILE_FILL_POINTS = (
+    (0.10, 0.10), (0.90, 0.10),
+    (0.10, 0.90), (0.90, 0.90),
+    (0.08, 0.50),
+)
+
+# 越靠前越优先：先把最差的补上
+BAND_RANK = {'red': 0, 'amber': 1, 'grey': 2, 'other': 3, 'green': 9}
+BAND_LABEL = {'green': '绿·全对', 'amber': '橙·一般', 'red': '粉·薄弱',
+              'grey': '灰·未做', 'other': '其他'}
+
+
+def rgb_hue_sat(rgb):
+    """返回 (色相 0-360, 饱和度 0-1)。灰/白时饱和度接近 0，色相无意义。"""
+    r, g, b = [c / 255.0 for c in rgb]
+    mx, mn = max(r, g, b), min(r, g, b)
+    d = mx - mn
+    if d < 1e-6:
+        return 0.0, 0.0
+    if mx == r:
+        h = 60.0 * (((g - b) / d) % 6)
+    elif mx == g:
+        h = 60.0 * ((b - r) / d + 2)
+    else:
+        h = 60.0 * ((r - g) / d + 4)
+    return h, d
+
+
+def classify_rgb(rgb):
+    """
+    一个像素属于哪一档。
+
+    (255,203,102) → 色相 39.6 → amber
+    (255,162,162) → 色相 0.0  → red
+    (140,229,162) → 色相134.8 → green
+    灰/白        → 饱和度 < 0.06 → grey
+    """
+    h, sat = rgb_hue_sat(rgb)
+    if sat < 0.06:
+        return 'grey'
+    if 85 <= h <= 175:
+        return 'green'
+    if 25 <= h < 85:
+        return 'amber'
+    if h < 25 or h >= 330:
+        return 'red'
+    return 'other'
+
+
+def grab_screen():
+    """
+    截一张全屏图，之后所有取色都从这张图上读。
+
+    为什么不用 pyautogui.pixel()：64 位下它走 gdi32.GetPixel，
+    DC 句柄一变大就炸 `OverflowError: int too long to convert`。
+    实测同一份坐标，有的点出 (30,27,38)，有的点直接抛异常 —— 完全不可靠。
+    screenshot() 走的是另一条路，一直正常；而且一次截图取 500 多个点，
+    比调 500 次 GDI 更快。
+    """
+    try:
+        return pyautogui.screenshot()
+    except Exception:
+        return None
+
+
+def tile_band(tile, img=None):
+    """
+    方框属于哪一档。取 5 个填充色采样点的众数。
+
+    众数而不是最大值/平均：底色是整块纯色，众数最稳；
+    边上偶尔压到阴影、选中框，会被投成少数派直接忽略。
+    """
+    if img is None:
+        img = grab_screen()
+    votes = {}
+    for fx, fy in TILE_FILL_POINTS:
+        px = int(tile['x'] + tile['w'] * fx)
+        py = int(tile['y'] + tile['h'] * fy)
+        if img is not None:
+            try:
+                if not (0 <= px < img.width and 0 <= py < img.height):
+                    continue
+                rgb = img.getpixel((px, py))
+            except Exception:
+                continue
+        else:
+            try:
+                rgb = pyautogui.pixel(px, py)
+            except Exception:
+                continue
+        band = classify_rgb((int(rgb[0]), int(rgb[1]), int(rgb[2])))
+        votes[band] = votes.get(band, 0) + 1
+    if not votes:
+        return None
+    return max(votes, key=lambda k: votes[k])
+
+
+def tile_is_done(tile, cfg=None):
+    """绿色 = 全对。判不准就返回 False —— 宁可真去重做一次。"""
+    return tile_band(tile) == 'green'
+
+
+# 悬浮框里的精确得分。实测文本形如
+# 「总体国家安全观的丰富内涵 掌握度：100% 提升掌握度」
+MASTERY_PCT_RE = re.compile(r'掌握度\s*[:：]?\s*(\d{1,3})\s*%')
+
+
+def hover_tile(tile):
+    """
+    把鼠标移到方框上，触发悬浮框。
+
+    先把指针挪开再移上来：tooltip 是 mouseenter 触发的，
+    指针本来就停在那个方框上时不会再触发一次。
+    """
+    try:
+        pyautogui.moveTo(tile['cx'], max(0, tile['cy'] - 200), duration=0.10)
+        time.sleep(0.10)
+        pyautogui.moveTo(tile['cx'], tile['cy'], duration=0.15)
+        return True
+    except Exception:
+        return False
+
+
+def read_mastery_pct(reader, tile, settle=0.45):
+    """
+    读这个方框**精确**的掌握度百分比。
+
+    **颜色只能分档**：绿色 = 掌握较好 = 80~100 共用一个颜色，
+    所以 80% 和 100% 在颜色上是一模一样的。
+    要判断"是不是全对"，只能读悬浮框里的数字。
+
+    返回 int 或 None（读不到就返回 None，调用方自己决定怎么兜）。
+    """
+    if not hover_tile(tile):
+        return None
+    if not sleep_interruptible(settle):
+        return None
+
+    items = reader.read()
+    if not items:
+        items = reader.read_window()
+
+    best = None
+    for it in items:
+        m = MASTERY_PCT_RE.search(it['text'] or '')
+        if not m:
+            continue
+        try:
+            pct = int(m.group(1))
+        except Exception:
+            continue
+        if not (0 <= pct <= 100):
+            continue
+        # 离方框越近越可信。页面左下角还有个「当前知识点掌握度」面板，
+        # 不判距离会把它的数字读成方框的。
+        dist = abs(it['cy'] - tile['cy']) + abs(it['cx'] - tile['cx']) // 2
+        if best is None or dist < best[0]:
+            best = (dist, pct)
+
+    if best is None or best[0] > 500:
+        return None
+    return best[1]
+
+
+def probe_colors(cfg, log=print):
+    """校准用：把每个方框的色值/分档打出来。"""
+    reader = ScreenReader(cfg['browser_keyword'])
+    if not reader.connect():
+        log('❌ 连不上浏览器页面')
+        return
+    tiles = read_mastery_grid(reader, log=log)
+    if not tiles:
+        log('❌ 没识别到方框（方框那页得是当前激活标签页）')
+        return
+
+    log(f'方框 {len(tiles)} 个，逐个采样（色相/饱和度/分档）：')
+    if not reader.bring_to_front():
+        log('❌ 拉不到前台 —— 浏览器被别的窗口盖着（游戏 / 全屏视频 / 别的应用）')
+        log('   先手动切到浏览器再跑；现在读到的屏幕不是网页')
+        return
+    time.sleep(0.4)
+    park_mouse()          # 鼠标停在方框上会弹出 tooltip，盖住邻居的颜色
+    count = {}
+    img = grab_screen()
+    for t in tiles:
+        if not is_visible(t):
+            log(f'  视口外    {t["name"][:24]}')
+            continue
+        bands = []
+        raw = []
+        for fx, fy in TILE_FILL_POINTS:
+            px = int(t['x'] + t['w'] * fx)
+            py = int(t['y'] + t['h'] * fy)
+            if img is None or not (0 <= px < img.width and 0 <= py < img.height):
+                continue
+            try:
+                rgb = img.getpixel((px, py))
+            except Exception:
+                continue
+            rgb = (int(rgb[0]), int(rgb[1]), int(rgb[2]))
+            h, s = rgb_hue_sat(rgb)
+            raw.append(f'#{rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X} h{h:3.0f} s{s:.2f}')
+            bands.append(classify_rgb(rgb))
+        band = max(set(bands), key=bands.count) if bands else '?'
+        count[band] = count.get(band, 0) + 1
+        extra = ''
+        if band == 'green':
+            # 绿色只是「掌握较好」这一档（80~100），必须再读百分比才知道满没满
+            pct = read_mastery_pct(reader, t)
+            extra = f'  → {pct}%' if pct is not None else '  → 读不到%'
+            if pct is not None and pct >= 100:
+                count['full'] = count.get('full', 0) + 1
+        log(f'  {BAND_LABEL.get(band, band):<8s} {t["name"][:24]:<26s} '
+            f'{raw[0] if raw else "":<22s}{extra}')
+        park_mouse()
+
+    log('\n分档统计: ' + ' · '.join(f'{BAND_LABEL.get(k, k)} {v}'
+                                   for k, v in sorted(count.items(),
+                                                      key=lambda kv: BAND_RANK.get(kv[0], 9))))
+    full = count.pop('full', 0)
+    if count.get('green'):
+        log(f'绿色 {count["green"]} 个里，满分(100%) {full} 个；'
+            f'其余 {count["green"] - full} 个是 80~99%，会被重做')
+    log(f'判定：满分跳过，其余全部重做；分数线 mastery.target_pct = '
+        f'{((cfg.get("mastery") or {}).get("target_pct", 100))}')
+
+
+def mastery_state_path(cfg):
+    m = cfg.get('mastery') or {}
+    name = m.get('state_file') or 'mastery_state.json'
+    if os.path.isabs(name):
+        return name
+    return os.path.join(app_dir(), name)
+
+
+def load_mastery_state(cfg):
+    """上次跑到哪了。坏了就当空的，不影响开跑。"""
+    p = mastery_state_path(cfg)
+    try:
+        with open(p, 'r', encoding='utf-8') as f:
+            st = json.load(f)
+        if not isinstance(st, dict):
+            raise ValueError('not a dict')
+        st.setdefault('done', [])
+        st.setdefault('failed', [])
+        return st
+    except Exception:
+        return {'done': [], 'failed': [], 'updated': ''}
+
+
+def save_mastery_state(cfg, st):
+    p = mastery_state_path(cfg)
+    st['updated'] = time.strftime('%Y-%m-%d %H:%M:%S')
+    try:
+        with open(p, 'w', encoding='utf-8') as f:
+            json.dump(st, f, ensure_ascii=False, indent=2)
+        return True
+    except Exception:
+        return False
+
+
+def answer_page(reader, clicker, solver, cfg, qs, should_stop=None, log=print):
+    """
+    答完当前这一屏的所有题。返回 (作答数, 是否被停止)。
+
+    常规考试和知识点掌握度两个模式共用这一份 —— 之前这段代码
+    只写在 run_loop 里，加新模式就得复制一遍，迟早两边不一致。
+    """
+    stop = should_stop or (lambda: False)
+    answered, stopped = 0, False
+
+    for i, q in enumerate(qs, 1):
+        if stop():
+            log('⏹ 已停止')
+            stopped = True
+            break
+
+        ans, how = solver.solve(q)
+        if not ans:
+            log(f'  [{i}] ✗ 未命中 | {q["stem"][:44]}')
+            continue
+        tg = targets_for(q, ans)
+        if not tg:
+            # 映射失败最容易被忽略：AI 给了答案、日志里也有，但这题其实没点。
+            # 把题干和选项一起打出来，才能看出是答案形式不对还是识别歪了。
+            solver.stats['unmap'] = solver.stats.get('unmap', 0) + 1
+            log(f'  [{i}] ✗ 答案 {ans} 无法映射到选项 | 题干: {q["stem"][:56]}'
+                f' | 选项: {"".join(o["letter"] for o in q["options"])}')
+            continue
+
+        letters = ''.join(t['letter'] for t in tg)
+        log(f'  [{i}] {q["type"]:<7s} → {letters} ({how}) | {q["stem"][:40]}')
+
+        if cfg['dry_run']:
+            for t in tg:
+                log(f'        将点 ({t["cx"]},{t["cy"]}) {t["letter"]}. {t["label"][:30]}')
+        else:
+            offset = cfg.get('click_offset_x', 0)
+            live = None
+            if cfg.get('verify_before_click', True):
+                # 复核：页面在这几秒里变过没有？按题干重新定位，不认旧坐标
+                live = locate_options_now(reader, q)
+                if not live:
+                    log('  ⚠ 复核时找不到这道题了（页面变了？），这题跳过不点')
+                    continue
+            for t in tg:
+                if stop():
+                    stopped = True
+                    break
+                cx, cy = t['cx'], t['cy']
+                if live is not None:
+                    hit = live.get(t['letter'])
+                    if not hit:
+                        log(f'  ⚠ 复核时页面里没有选项 {t["letter"]}，跳过')
+                        continue
+                    if abs(hit[0] - cx) > 1 or abs(hit[1] - cy) > 1:
+                        log(f'     ↻ 坐标已变 ({cx},{cy}) → ({hit[0]},{hit[1]})，按新的点')
+                    cx, cy = hit
+                if in_dead_zone(cy) or not on_screen(cx + offset, cy):
+                    log(f'  ⚠ 选项 {t["letter"]} 的 ({cx + offset},{cy}) 点不到'
+                        f'（{"屏幕外" if not on_screen(cx + offset, cy) else "任务栏死区"}），走 UIA')
+                target = {'text': t['label'], 'cx': cx + offset, 'cy': cy}
+                if not click_item(reader, clicker, target, log):
+                    log(f'  ⚠ 选项 {t["letter"]}（{t["label"][:14]}）没点上')
+                if not sleep_interruptible(cfg['interval_ms'] / 1000.0, stop):
+                    stopped = True
+                    break
+            if stopped:
+                break
+        answered += 1
+        if not sleep_interruptible(cfg['interval_ms'] / 1000.0, stop):
+            stopped = True
+            break
+
+    return answered, stopped
+
+
+def _hover_tile(clicker, tile):
+    """
+    把鼠标移到方框上，触发 tooltip。
+
+    关键：先把鼠标挪到别处再移上去。element-ui 的提示是 mouseenter 触发的，
+    鼠标本来就停在那个方框上时不会再触发一次 —— 从列表页回来的时候
+    指针正好还留在上一个方框的位置，直接 hover 是没反应的。
+    """
+    try:
+        pyautogui.moveTo(tile['cx'], max(0, tile['cy'] - 220), duration=0.10)
+        time.sleep(0.12)
+    except Exception:
+        pass
+    clicker.hover(tile['cx'], tile['cy'])
+
+
+def locate_tile_now(reader, name):
+    """
+    按名字重新读一次方框，拿它**当前**的坐标。
+
+    从列表页退回来时页面会重排/滚动，启动时读的那批坐标就过期了 ——
+    实测第 4 个方框就是这么悬浮不到、三次都没出「提升掌握度」的
+    （前面三个用的还是同一批旧坐标，运气好没被挪动）。
+    """
+    want = (name or '').strip()
+    if not want:
+        return None
+    try:
+        lists = reader.read_lists()
+    except Exception:
+        return None
+    for lst in lists:
+        for it in lst.get('items') or []:
+            nm = (it.get('name') or '').strip()
+            if nm == want or nm.startswith(want) or want.startswith(nm):
+                rec = dict(it)
+                rec['text'] = it['name']
+                return rec
+    return None
+
+
+def open_mastery_tile(reader, clicker, tile, cfg, should_stop=None, log=print):
+    """
+    点开一个知识点方框：悬浮出「提升掌握度」→ 点它 → 进入小测页。
+
+    只悬浮，不点方框。点方框在有些渲染下会打开"知识点详情"侧栏，
+    把网格盖住 —— 之后再怎么悬浮都碰不到方框，看起来像"按钮不出现"。
+    """
+    m = cfg.get('mastery') or {}
+    stop = should_stop or (lambda: False)
+
+    def _find_open_btn():
+        for it in reader.read():
+            if OPEN_TILE_BTN_RE.match(it['text'].strip()) and it['w'] > 24:
+                return it
+        # 悬浮层/弹层有时挂在 Document 外面，整窗再找一次
+        for it in reader.read_window():
+            if OPEN_TILE_BTN_RE.match(it['text'].strip()) and it['w'] > 24:
+                return it
+        return None
+
+    btn = None
+    for attempt in range(4):
+        if attempt:
+            log(f'    · 还没出「提升掌握度」，重试第 {attempt} 次')
+            # 万一被误点出详情浮层，先 Esc 关掉
+            try:
+                pyautogui.press('esc')
+            except Exception:
+                pass
+            time.sleep(0.3)
+            fresh = locate_tile_now(reader, tile['name'])
+            if fresh:
+                if abs(fresh['cx'] - tile['cx']) > 2 or abs(fresh['cy'] - tile['cy']) > 2:
+                    log(f'      ↻ 方框坐标变了 ({tile["cx"]},{tile["cy"]}) → '
+                        f'({fresh["cx"]},{fresh["cy"]})，按新的来')
+                tile = fresh
+
+        _hover_tile(clicker, tile)
+        if not sleep_interruptible(0.7, stop):
+            return False
+        btn = _find_open_btn()
+        if btn:
+            break
+
+    if not btn:
+        log('    ✗ 找不到「提升掌握度」—— 方框可能只是跳详情，或页面结构变了')
+        return False
+
+    log(f'    → 点「{btn["text"].strip()}」 ({btn["cx"]},{btn["cy"]})')
+    if not click_item(reader, clicker, btn, log):
+        return False
+    if not sleep_interruptible(m.get('wait_open', 2.2), stop):
+        return False
+
+    # 校验真的进了小测页。tooltip 有时候会把第一次点击吞掉（它自己先消失），
+    # 不校验的话下一步就会对着方框列表当小测页答，然后一路错下去。
+    if _in_quiz(reader):
+        return True
+
+    log('    · 点了没进小测页，重新悬浮再点一次')
+    fresh = locate_tile_now(reader, tile['name']) or tile
+    _hover_tile(clicker, fresh)
+    if not sleep_interruptible(0.6, stop):
+        return False
+    btn2 = _find_open_btn() or btn
+    if not click_item(reader, clicker, btn2, log):
+        return False
+    if not sleep_interruptible(m.get('wait_open', 2.2), stop):
+        return False
+    if _in_quiz(reader):
+        return True
+
+    log('    ✗ 两次都没进小测页 —— 这个方框先跳过')
+    return False
+
+
+def _in_quiz(reader):
+    """当前这页是不是那个知识点小测。"""
+    items = reader.read()
+    return bool(looks_like_mastery_exam(items) or looks_like_exam(items))
+
+
+def solve_mastery_exam(reader, clicker, solver, cfg, should_stop=None, log=print):
+    """
+    把当前这个知识点的小测答完并提交。
+
+    返回 (status, 作答数)，status 取值：
+      submitted   已提交
+      stopped     被叫停
+      captcha     碰到验证码
+      no_questions 没识别到题目 / 页不对
+      no_submit   提交没走完
+    """
+    m = cfg.get('mastery') or {}
+    stop = should_stop or (lambda: False)
+    total, pages = 0, 0
+    last_sig, same = None, 0
+    max_pages = int(m.get('max_pages', 40) or 40)
+
+    while pages < max_pages:
+        if stop():
+            return 'stopped', total
+        pages += 1
+
+        items = reader.read()
+        if has_captcha(items):
+            log('    ⚠ 出现验证码 —— 停手，交给你点')
+            return 'captcha', total
+        if not (looks_like_mastery_exam(items) or looks_like_exam(items)):
+            log('    ⚠ 这页不像小测页了（被踢出去 / 加载失败）')
+            return 'no_questions', total
+
+        qs = group_questions(items)
+        if not qs:
+            if pages == 1:
+                log('    ✗ 本屏没有识别到题目')
+                return 'no_questions', total
+            break
+
+        # 翻页没生效 = 到最后一屏了（和常规考试同一个判据）
+        sig = tuple(q['key'][:80] for q in qs)
+        if sig == last_sig:
+            same += 1
+            if same >= 1:
+                log('    · 翻页后题目没变 → 到最后一屏')
+                break
+        else:
+            same, last_sig = 0, sig
+
+        log(f'    ── 第 {pages} 屏：{len(qs)} 题 ──')
+        n, stopped = answer_page(reader, clicker, solver, cfg, qs, stop, log)
+        total += n
+        if stopped:
+            return 'stopped', total
+
+        nxt = find_next_button(items)
+        if not nxt:
+            break
+        log(f'    → 点「下一题」({nxt["cx"]},{nxt["cy"]})')
+        if not click_item(reader, clicker, nxt, log):
+            break
+        if not sleep_interruptible(m.get('wait_page', 1.6), stop):
+            return 'stopped', total
+
+    if stop():
+        return 'stopped', total
+
+    if not m.get('auto_submit', True):
+        log('    · mastery.auto_submit 关着，不提交（这次白跑）')
+        return 'no_submit', total
+
+    if has_captcha(reader.read()):
+        log('    ⚠ 提交前看到验证码 —— 停手')
+        return 'captcha', total
+
+    log('    → 提交')
+    if not submit_quiz(reader, clicker, log=log, should_stop=stop):
+        return 'no_submit', total
+    sleep_interruptible(m.get('wait_back', 2.5), stop)
+    return 'submitted', total
+
+
+def exit_mastery_exam(reader, clicker, cfg, should_stop=None, log=print):
+    """
+    从小测页退回方框列表。
+
+    实测这页 UIA 树里只有 上一题 / 下一题 / 提交，**没有返回也没有退出**，
+    所以主路径是浏览器后退 Alt+←；页面上要是冒出返回类按钮就先点它（更稳）。
+    """
+    m = cfg.get('mastery') or {}
+    stop = should_stop or (lambda: False)
+    wait = float(m.get('wait_back', 2.5) or 2.5)
+
+    if looks_like_mastery(reader.read()):
+        return True
+
+    # 提交之后不一定直接回到列表：实测有一次是先进了结果页，
+    # 后退一次只回到小测页，再退一次才到方框列表。
+    # 所以这里最多退 4 次，每一步都先试按钮、再试 Alt+←。
+    max_back = 4
+    for attempt in range(max_back):
+        if stop():
+            return False
+
+        # a) 页面上有 返回/关闭/完成/我知道了 就点它（比后退稳）
+        cands = [it for it in reader.read()
+                 if EXIT_BTN_RE.match(it['text'].strip()) and it['w'] > 18]
+        if cands:
+            cands.sort(key=lambda it: (not it.get('enabled', True), it['y']))
+            b = cands[0]
+            log(f'    ← 点「{b["text"].strip()}」 ({b["cx"]},{b["cy"]})')
+            click_item(reader, clicker, b, log)
+            if sleep_interruptible(wait, stop) and looks_like_mastery(reader.read()):
+                return True
+            continue
+
+        # b) 浏览器后退
+        log(f'    ← 没有可点的返回按钮，用 Alt+← 后退（第 {attempt + 1} 次）')
+        try:
+            reader.activate()
+            time.sleep(0.2)
+        except Exception:
+            pass
+        try:
+            pyautogui.hotkey('alt', 'left')
+        except Exception as e:
+            log(f'    ✗ 发不出 Alt+←: {e}')
+            return False
+
+        if not sleep_interruptible(wait, stop):
+            return False
+        for _ in range(5):
+            if looks_like_mastery(reader.read()):
+                return True
+            if not sleep_interruptible(0.5, stop):
+                return False
+
+    # 退不回去。把当前页面前几个文本打出来 —— 否则"退不回去"根本没法查。
+    log('    ✗ 后退 %d 次都没回到方框列表，当前页面是：' % max_back)
+    for it in reader.read()[:10]:
+        if it['text'].strip():
+            log(f'        ({it["x"]:5d},{it["y"]:5d}) {it["text"][:52]}')
+    return False
+
+
+def _scan_bands(tiles):
+    """给一批方框打分档，返回 {名字: band}。整批共用一张截图。"""
+    img = grab_screen()
+    out = {}
+    for t in tiles:
+        try:
+            out[t['name']] = tile_band(t, img)
+        except Exception:
+            out[t['name']] = None
+    return out
+
+
+def park_mouse():
+    """
+    把鼠标挪到页面左边的空白处。
+
+    读颜色之前必须做：鼠标停在方框上时 tooltip 是展开的，
+    它会盖住旁边的方框 —— 实测把一块灰方框读成了 #09090B（黑）。
+    """
+    try:
+        w, h = screen_size()
+        pyautogui.moveTo(12, int(h * 0.45), duration=0.12)
+        time.sleep(0.30)
+    except Exception:
+        pass
+
+
+def is_visible(tile):
+    """这个方框现在真的在屏幕上吗（滚出去的就点不到、也读不准色）。"""
+    x, y = tile['cx'], tile['cy']
+    if not on_screen(x, y):
+        return False
+    if in_dead_zone(y):
+        return False
+    return True
+
+
+def wheel(notches, x, y):
+    """
+    在 (x,y) 处发滚轮事件。负数 = 向下滚。
+
+    **不能用 pyautogui.scroll**：这个环境里它是哑的 —— 实测
+    wheel 之后页面纹丝不动（y 只差 4px 的布局抖动），
+    PageDown / Ctrl+End 也一样。而 Win32 的 mouse_event 一次 -720 就翻了整整一屏。
+    和 pyautogui.pixel 那个 GetPixel 崩掉是同一类毛病：别信它的输入注入。
+    """
+    try:
+        ctypes.windll.user32.SetCursorPos(int(x), int(y))
+    except Exception:
+        return False
+    time.sleep(0.10)
+    delta = int(notches) * 120          # 一格 = 120
+    try:
+        ctypes.windll.user32.mouse_event(0x0800, 0, 0, delta, 0)   # MOUSEEVENTF_WHEEL
+        return True
+    except Exception:
+        return False
+
+
+def scroll_page(notches=6, down=True, at=None):
+    """
+    滚一屏。
+
+    at: 把鼠标放哪儿再滚。默认放屏幕中间 —— 但如果浏览器窗口不是全屏，
+    屏幕中间可能落在别的窗口上，滚的就是别人。所以调用方应该传一个
+    确实在网格上的点。
+    """
+    if at is None:
+        w, h = screen_size()
+        at = (w // 2, int(h * 0.55))
+    wheel(-abs(notches) if down else abs(notches), at[0], at[1])
+    time.sleep(0.55)
+
+
+def scroll_page_top(reader=None, rounds=4, notches=15):
+    """
+    滚回页面顶部。
+
+    不用 Ctrl+Home —— 实测键盘注入在这个页面上也不生效。
+    直接往上狂滚几轮，每轮都重读一次确认可见方框换了没有。
+    """
+    w, h = screen_size()
+    at = (w // 2, int(h * 0.55))
+    if reader is not None:
+        tiles = read_mastery_grid(reader)
+        anchor = grid_anchor(tiles)
+        if anchor:
+            at = anchor
+
+    prev = None
+    for _ in range(max(1, rounds)):
+        wheel(abs(notches), at[0], at[1])
+        time.sleep(0.5)
+        if reader is None:
+            continue
+        tiles = read_mastery_grid(reader)
+        vis = visible_names(tiles)
+        if prev is not None and vis == prev:
+            return                     # 滚不动了 = 已经在顶上
+        prev = vis
+        anchor = grid_anchor(tiles)
+        if anchor:
+            at = anchor
+
+
+def grid_anchor(tiles):
+    """从一个方框列表里挑一个"确实在网格上"的坐标，用来当滚轮落点。"""
+    vis = [t for t in tiles if is_visible(t)]
+    if not vis:
+        return None
+    vis.sort(key=lambda t: (t['cy'], t['cx']))
+    return vis[len(vis) // 2]['cx'], vis[len(vis) // 2]['cy']
+
+
+def visible_names(tiles):
+    """当前视口里能看到的方框名字（用来判断"滚动了没有"）。"""
+    return tuple(t['name'] for t in tiles if is_visible(t))
+
+
+def sort_tiles_visual(tiles):
+    """
+    按**人眼看到的顺序**排：先上下（一行一行），再左右。
+
+    不能直接用 DOM 顺序，也不能按颜色排 —— 之前按"最差优先"排序输出，
+    干跑列表看起来完全是乱的，和页面上的网格对不上。
+    """
+    return sorted(tiles, key=lambda t: (round(t['cy'] / 40.0), t['cx']))
+
+
+def scroll_until_changed(reader, tiles, down=True, max_tries=4, notches=5):
+    """
+    往下滚，直到**可见方框真的换了**为止。
+
+    为什么不能滚一下就完事：
+      · 滚轮可能落在不可滚的区域上，什么都没动
+      · 页面可能有多个滚动容器
+      · 一屏的高度和 5 格滚轮不一定对得上
+    所以每滚一次就重读一遍，比对可见方框名字；没变就换个滚法再试。
+    返回 (新的方框列表, 可见名字, 滚了几次)。滚不动会返回原样。
+    """
+    before = visible_names(tiles)
+    cur = tiles
+
+    for attempt in range(max_tries):
+        # 锚点每次重新算。页面滚下去之后，原来那个坐标可能已经落在侧栏、
+        # 吸顶表头或空白上 —— 滚轮在那儿是哑的，看起来就像"滚不动"。
+        scroll_page(notches, down=down, at=grid_anchor(cur))
+        park_mouse()
+        fresh = read_mastery_grid(reader)
+        if fresh:
+            cur = fresh
+        after = visible_names(cur)
+        if after and after != before:
+            return cur, after, attempt + 1
+
+        # 滚轮没反应：连发两倍再试，锚点用最新的
+        scroll_page(notches * 2, down=down, at=grid_anchor(cur))
+        park_mouse()
+        fresh = read_mastery_grid(reader)
+        if fresh:
+            cur = fresh
+        after = visible_names(cur)
+        if after and after != before:
+            return cur, after, attempt + 1
+
+    return cur, visible_names(cur), max_tries
+
+
+def calibrate_wheel(reader):
+    """
+    量一下"滚一格大约移动多少像素"，给 scroll_to_tile 用。
+
+    页面高度不知道、缩放不知道，硬编码格数一定会滚过头。
+    方法：记住一个方框的 y，滚几格，再看它的 y 变了多少。
+    """
+    tiles = read_mastery_grid(reader)
+    ref = next((t for t in tiles if is_visible(t)), None)
+    if ref is None:
+        return None
+    y0, name = ref['y'], ref['name']
+    for n in (3, 6, 10):
+        scroll_page(n, down=True, at=grid_anchor(tiles))
+        park_mouse()
+        t2 = read_mastery_grid(reader)
+        moved = next((t for t in t2 if t['name'] == name), None)
+        if moved is None:
+            continue
+        d = y0 - moved['y']
+        if d > 5:
+            return d / float(n)
+    return None
+
+
+def scroll_to_tile(reader, name, px_per_notch=None, want_y=None, rounds=8):
+    """
+    把指定方框滚到视口里，返回它**最新**的记录（拿不到就返回 None）。
+
+    为什么不按"一屏一屏"遍历：一屏只露 24 个，往下滚一格又跳过一行，
+    永远漏掉几排。而且到底的时候浏览器会钳住滚动，一下子跳过好几行 ——
+    这就是"下面还有很多没做"的真正原因。
+    按方框逐个滚到位，覆盖率就是 100%。
+    """
+    if want_y is None:
+        want_y = int(screen_size()[1] * 0.5)
+    tiles = read_mastery_grid(reader)
+    me = next((t for t in tiles if t['name'] == name), None)
+
+    for _ in range(max(1, rounds)):
+        if me is None:
+            return None
+        sh = screen_size()[1]
+        if is_visible(me) and 60 < me['cy'] < sh - 60:
+            return me
+        dy = me['cy'] - want_y
+        step = max(20.0, float(px_per_notch or 120.0))
+        n = int(abs(dy) / step)
+        n = max(1, min(n, 30))
+        scroll_page(n, down=(dy > 0), at=grid_anchor(tiles))
+        park_mouse()
+        tiles = read_mastery_grid(reader)
+        me = next((t for t in tiles if t['name'] == name), None)
+    return me
+
+
+def read_result_pct(reader):
+    """
+    提交之后当前页面上显示的掌握度。
+
+    交完卷会有一个结果页/弹窗，上面就写着这次的掌握度 —— 比退回列表再悬浮
+    更直接，也更快（省一次滚动 + 一次悬浮）。读不到返回 None，
+    调用方再退回用悬浮读。
+
+    实测这一页的文字形如「本次掌握度 80%」或「掌握度：100%」，
+    两种都吃，因为用的是同一个正则。
+    """
+    pages = []
+    try:
+        pages.append(reader.read())
+    except Exception:
+        pass
+    try:
+        pages.append(reader.read_window())
+    except Exception:
+        pass
+
+    for items in pages:
+        for it in items or []:
+            m = MASTERY_PCT_RE.search(it['text'] or '')
+            if not m:
+                continue
+            try:
+                pct = int(m.group(1))
+            except Exception:
+                continue
+            if 0 <= pct <= 100:
+                return pct
+    return None
+
+
+def audit_greens(reader, stop, log, target_pct, names=None):
+    """
+    专门遍历一遍**绿色**方框，逐个核对是不是真满分。
+
+    为什么非要有这一步：绿色是「掌握较好」这一档，80~100 共用一个颜色。
+    做完一遍之后，光看"有没有绿的"根本不知道是不是满分。
+    只能一个个悬浮、读百分比。
+
+    返回 (核对个数, [(名字, 百分比), ...] 不满分的)。
+    """
+    checked, bad = 0, []
+    tiles = read_mastery_grid(reader)
+    order = sort_tiles_visual(tiles)
+    if names is not None:
+        order = [t for t in order if t['name'] in names]
+    px = calibrate_wheel(reader)
+
+    for t0 in order:
+        if stop():
+            break
+        me = scroll_to_tile(reader, t0['name'], px)
+        if not me:
+            continue
+        if tile_band(me) != 'green':
+            continue
+        checked += 1
+        pct = read_mastery_pct(reader, me)
+        park_mouse()
+        if pct is not None and pct < target_pct:
+            bad.append((t0['name'], pct))
+            log(f'      · {t0["name"][:22]} 只有 {pct}%')
+    return checked, bad
+
+
+def _band_summary(bands):
+    cnt = {}
+    for b in bands.values():
+        cnt[b] = cnt.get(b, 0) + 1
+    parts = [f'{BAND_LABEL.get(k, k)} {v}'
+             for k, v in sorted(cnt.items(), key=lambda kv: BAND_RANK.get(kv[0], 9))]
+    return ' · '.join(parts) if parts else '（读不到颜色）'
+
+
+def run_mastery_loop(cfg, should_stop=None, log=print, limit=None):
+    """
+    知识点掌握度主循环：方框 → 小测 → 提交 → 退回 → 下一个。
+
+    目标不是"跑一遍"，是**全绿**。方框颜色就是掌握度分档
+    （绿=全对 / 橙=一般 / 粉=薄弱 / 灰=没做过），所以：
+    每遍只挑非绿的做，做完重扫一遍，还有非绿的就再来一遍，
+    直到全绿或者到 max_passes。
+    """
+    stop = should_stop or (lambda: False)
+    m = cfg.get('mastery') or {}
+    stats = {'tiles': 0, 'todo': 0, 'done': 0, 'failed': 0, 'questions': 0,
+             'submitted': 0, 'captcha': 0, 'passes': 0, 'stopped': False,
+             'greens_checked': 0, 'greens_bad': 0,
+             'bank': 0, 'ai': 0, 'miss': 0, 'unmap': 0}
+
+    reader = ScreenReader(cfg['browser_keyword'])
+    if not reader.connect():
+        log('❌ 连不上浏览器页面')
+        return stats
+
+    solver = Solver(cfg, log=log)
+    clicker = Clicker(cfg)
+
+    if not looks_like_mastery(reader.read()):
+        # 上次可能就停在某个知识点的小测页上（提交完没退出去就关了窗口）。
+        # 这时候不该直接报错让人手动处理 —— 先自己试着退回来。
+        items = reader.read()
+        if looks_like_mastery_exam(items) or looks_like_exam(items):
+            log('↩ 当前停在小测页，先试着退回方框列表…')
+            if exit_mastery_exam(reader, clicker, cfg, stop, log):
+                log('   ✅ 退回来了，继续')
+            else:
+                log('❌ 退不回方框列表 —— 请手动点浏览器后退，回到那一页再开始')
+                return stats
+        else:
+            log('❌ 当前页不是「知识点掌握度」页')
+            log('   先切到 课程 → 掌握度（一堆方框那页）再开始')
+            return stats
+
+    tiles = read_mastery_grid(reader, log=log)
+    stats['tiles'] = len(tiles)
+    if not tiles:
+        log('❌ 一个知识点方框都没识别到（页面结构变了？先跑 --probe 看读到什么）')
+        return stats
+
+    chapters = []
+    for t in tiles:
+        if not chapters or chapters[-1] != t['chapter']:
+            chapters.append(t['chapter'])
+    log(f'✅ 识别到 {len(tiles)} 个方框，{len(chapters)} 个章节')
+    log('   章节: ' + ' / '.join((c or '?') for c in chapters[:10])
+        + (' …' if len(chapters) > 10 else ''))
+
+    state = load_mastery_state(cfg)
+    done = set(state.get('done') or [])
+    skip_done = bool(m.get('skip_done', True))
+    redo_till_green = bool(m.get('redo_till_green', True))
+    priority = (m.get('priority') or 'worst').lower()
+    max_passes = max(1, int(m.get('max_passes', 3) or 3))
+    target_pct = int(m.get('target_pct', 100) or 100)
+    # 同一个知识点最多当场重做几次。够把"差一题"补上，又不至于死磕。
+    max_attempts = max(1, int(m.get('max_attempts', 3) or 3))
+    cap = int(limit if limit is not None else (m.get('limit_per_run') or 0))
+
+    if cfg['dry_run']:
+        # 干跑 = 把"这一遍会做什么"完整算出来给你看，不动鼠标答题。
+        # 必须**逐屏**做，不能一次性扫全部 114 个：
+        # 屏幕上只有二十来个方框，剩下 90 个在视口外，根本没有像素可读。
+        # （之前就是一次性扫，结果 90 个全报"读不到颜色"，看着像坏了。）
+        if not reader.bring_to_front():
+            log('❌ 浏览器拉不到前台，读不到颜色 —— 先手动切到浏览器')
+            return stats
+        park_mouse()
+
+        scroll_page_top(reader)
+        order = sort_tiles_visual(read_mastery_grid(reader))
+        px = calibrate_wheel(reader)
+        log(f'（干跑：只体检不答题）共 {len(order)} 个方框，逐个滚到眼前'
+            + (f'（滚轮一格 ≈ {int(px)}px）' if px else ''))
+        rows = []
+        for i, t0 in enumerate(order, 1):
+            if stop():
+                break
+            me = scroll_to_tile(reader, t0['name'], px)
+            if not me:
+                log(f'   [{i:3d}] ✗ 滚不到 {t0["name"][:22]}')
+                continue
+            b = tile_band(me)
+            pct = None
+            if b != 'grey':
+                pct = read_mastery_pct(reader, me)
+                park_mouse()
+            if b == 'grey':
+                verdict = '要做'
+            elif pct is None:
+                verdict = '要做（读不到%）' if b != 'green' else '不确定（读不到%）'
+            elif pct >= target_pct:
+                verdict = '跳过（满分）'
+            else:
+                verdict = f'要做（只有{pct}%）'
+            rows.append((me, b, pct, verdict))
+            log(f'   [{i:3d}] {BAND_LABEL.get(b, b or "?"):<8s} '
+                f'{(str(pct) + "%") if pct is not None else "   -":>5s}  '
+                f'{verdict:<16s} {me["name"][:26]}')
+
+        todo_n = sum(1 for r in rows if r[3].startswith('要做'))
+        full_n = sum(1 for r in rows if r[3].startswith('跳过'))
+        unk_n = sum(1 for r in rows if '读不到' in r[3] or '不确定' in r[3])
+        log(f'\n体检结果：体检 {len(rows)}/{len(order)} 个，'
+            f'要做 {todo_n}，满分跳过 {full_n}'
+            + (f'，读不到 {unk_n}' if unk_n else ''))
+        if len(rows) < len(order):
+            log(f'⚠ 有 {len(order) - len(rows)} 个没滚到，那几个会漏')
+        return stats
+
+    if not reader.bring_to_front():
+        log('❌ 浏览器拉不到前台 —— 被别的窗口盖着（游戏 / 全屏视频 / 别的应用）')
+        log('   这个模式是真的在点鼠标，盖着就会点到别人身上，所以不往下走')
+        log('   手动切到浏览器再开始')
+        return stats
+    park_mouse()
+
+    attempted = 0
+    pass_no = 0
+    # 打不开的方框（多半是「免考」那种没有提升按钮的）。
+    # 记下来，后面几遍别再拿它浪费时间。
+    give_up = set()
+    all_green = False
+    halt = False
+
+    while pass_no < max_passes and not all_green and not halt:
+        if stop():
+            stats['stopped'] = True
+            break
+        pass_no += 1
+        stats['passes'] = pass_no
+        pass_todo = 0
+        seen_pass = set()      # 相邻两屏会重叠，同一个方框本遍只做一次
+
+        # 114 个方框比一屏高得多。**按方框逐个滚到眼前**，不要一屏一屏翻：
+        # 一屏只露 24 个，滚一格又跳过一行，到底时浏览器还会钳住滚动
+        # 一下子跨过好几排 —— 实测 12 屏只走到 100/114，剩下的永远漏掉。
+        scroll_page_top(reader)
+        order = sort_tiles_visual(read_mastery_grid(reader, log=log))
+        log(f'── 第 {pass_no} 遍：{len(order)} 个方框，按页面顺序逐个处理')
+        px = calibrate_wheel(reader)
+        if px:
+            log(f'   滚轮标定：一格 ≈ {int(px)} px')
+        else:
+            log('   滚轮标定失败，用默认步长')
+
+        for i, t0 in enumerate(order, 1):
+            if stop():
+                stats['stopped'] = True
+                halt = True
+                break
+            if halt:
+                break
+            if t0['name'] in give_up or t0['name'] in seen_pass:
+                continue
+            seen_pass.add(t0['name'])
+
+            me = scroll_to_tile(reader, t0['name'], px)
+            if not me:
+                log(f'   [{i}/{len(order)}] ✗ 滚不到「{t0["name"][:20]}」')
+                continue
+
+            b = tile_band(me)
+            pct = None
+            if b != 'grey':
+                pct = read_mastery_pct(reader, me)
+                park_mouse()
+
+            if b == 'grey':
+                pass                                    # 遗漏点 0 分，要做
+            elif b == 'green' and pct is None:
+                continue                                # 绿色读不到 %，按 80~100 放行
+            elif pct is not None and pct >= target_pct:
+                continue                                # 满分，跳过
+            elif pct is None and b != 'green':
+                pass                                    # 其它颜色读不到 → 宁可做一次
+            elif pct is not None and pct < target_pct and b == 'green':
+                log(f'   · {me["name"][:20]} 是绿的但只有 {pct}%，要做')
+
+            if (not redo_till_green) and skip_done and me['name'] in done:
+                continue
+            if cap > 0 and attempted >= cap:
+                log(f'已经做了 {attempted} 个（上限 {cap}），停')
+                halt = True
+                break
+
+            tag = BAND_LABEL.get(b, b or '?')
+            if pct is not None:
+                tag += f' {pct}%'
+            log(f'── [{pass_no}·{i}/{len(order)}] {tag} · '
+                f'{me["chapter"] or "?"} · {me["name"]} ──')
+            stats['todo'] += 1
+            pass_todo += 1
+
+            # 一个方框可能要做好几次才满分。**当场重做**，不再等下一遍 ——
+            # 跑一趟就把 114 个全部做完，而不是反复重跑。
+            settled = False
+            skip_tile = False
+            for attempt in range(1, max_attempts + 1):
+                if stop() or halt:
+                    break
+                if attempt > 1:
+                    log(f'    ↻ 掌握度没到 {target_pct}%，当场重做（第 {attempt} 次）')
+                    again = scroll_to_tile(reader, me['name'], px)
+                    if again:
+                        me = again
+
+                if not open_mastery_tile(reader, clicker, me, cfg, stop, log):
+                    now = tile_band(me)
+                    if now == 'green':
+                        log('    · 这个方框已经是绿的，跳过')
+                        skip_tile = True
+                        break
+                    stats['failed'] += 1
+                    give_up.add(me['name'])
+                    log(f'    ✗ 打不开（{BAND_LABEL.get(now, now)}），不再试它')
+                    try:
+                        pyautogui.press('esc')
+                    except Exception:
+                        pass
+                    sleep_interruptible(0.4, stop)
+                    if not looks_like_mastery(reader.read()):
+                        log('    · 页面不在方框列表，先退回来再继续')
+                        if not exit_mastery_exam(reader, clicker, cfg, stop, log):
+                            log('✗ 回不到方框列表 —— 停在这里，不往下盲点')
+                            stats['stopped'] = True
+                            halt = True
+                        else:
+                            skip_tile = True
+                    else:
+                        skip_tile = True
+                    break
+
+                attempted += 1
+                status, nq = solve_mastery_exam(reader, clicker, solver, cfg, stop, log)
+                stats['questions'] += nq
+                if status == 'submitted':
+                    stats['submitted'] += 1
+                elif status == 'captcha':
+                    stats['captcha'] += 1
+                if status == 'stopped':
+                    stats['stopped'] = True
+
+                # 交完卷**先就地读结果页**上的掌握度 —— 这一步最省事，
+                # 省掉"退回去 + 再滚过来 + 再悬浮"三个动作。
+                result_pct = read_result_pct(reader)
+
+                # 不管成没成，都得先退出来 —— 否则下一个方框根本点不到
+                if not exit_mastery_exam(reader, clicker, cfg, stop, log):
+                    log('✗ 退不回方框列表 —— 停在这里，不往下盲点了')
+                    stats['failed'] += 1
+                    stats['stopped'] = True
+                    halt = True
+                    break
+
+                now = None
+                if result_pct is None:
+                    fresh = locate_tile_now(reader, me['name'])
+                    now = tile_band(fresh) if fresh else None
+                    result_pct = read_mastery_pct(reader, fresh) if fresh else None
+                    park_mouse()
+
+                if result_pct is not None and result_pct >= target_pct:
+                    settled = True
+                    stats['done'] += 1
+                    log(f'    ✅ 掌握度 {result_pct}%（满分）')
+                    if me['name'] not in done:
+                        done.add(me['name'])
+                        state.setdefault('done', []).append(me['name'])
+                    state['failed'] = [x for x in (state.get('failed') or [])
+                                       if x != me['name']]
+                    break
+
+                if result_pct is None:
+                    if now is None:
+                        now = tile_band(me)
+                    if now == 'green':
+                        # 读不到数字但确实变绿了。绿色最低也有 80%，
+                        # 先当过了，但要说清楚 —— 不然又变成"为什么算了"。
+                        settled = True
+                        stats['done'] += 1
+                        log('    ⚠ 读不到百分比，按颜色算过了（绿色 = 80~100 档）')
+                        if me['name'] not in done:
+                            done.add(me['name'])
+                            state.setdefault('done', []).append(me['name'])
+                    else:
+                        log(f'    ⚠ 读不到百分比，颜色是{BAND_LABEL.get(now, now or "未知")}')
+                    break
+
+                log(f'    ⚠ 掌握度 {result_pct}%，没到 {target_pct}%')
+                if status != 'submitted':
+                    break
+                if attempt >= max_attempts:
+                    log(f'    这个点已经做了 {max_attempts} 次还没满分，先放过')
+                    break
+
+            save_mastery_state(cfg, state)
+
+            if halt or stats['stopped']:
+                break
+            if not settled and not skip_tile:
+                stats['failed'] += 1
+                if me['name'] not in (state.get('failed') or []):
+                    state.setdefault('failed', []).append(me['name'])
+                save_mastery_state(cfg, state)
+
+            if status == 'captcha' and m.get('stop_on_captcha', True):
+                log('⏹ 碰到验证码，整个模式停手 —— 你点完再继续')
+                stats['stopped'] = True
+                halt = True
+                break
+            if status == 'stopped':
+                halt = True
+                break
+
+            # 刚退回列表时 DOM 还在重排，紧接着悬浮多半触发不了 tooltip。
+            if not sleep_interruptible(max(1.0, cfg['interval_ms'] / 1000.0), stop):
+                stats['stopped'] = True
+                halt = True
+                break
+
+        if halt or stats['stopped']:
+            break
+
+        # ── 本遍做完，专门核一遍绿色方框 ──
+        # 绿色 = 80~100 一档，光看颜色不知道满不满，必须逐个读百分比。
+        scroll_page_top(reader)
+        log('── 核对绿色方框（绿色是 80~100 的区间，逐个读百分比）──')
+        checked, bad = audit_greens(reader, stop, log, target_pct)
+        stats['greens_checked'] += checked
+        if bad:
+            log(f'   ⚠ 核对 {checked} 个绿色，{len(bad)} 个没到 {target_pct}%')
+            for n, p in bad[:12]:
+                log(f'      · {n[:24]} {p}%')
+            if len(bad) > 12:
+                log(f'      … 其余 {len(bad) - 12} 个略')
+            stats['greens_bad'] = len(bad)
+            if not redo_till_green:
+                log('   redo_till_green 关着，不做第二遍')
+                break
+        else:
+            log(f'   ✅ 核对 {checked} 个绿色，全部达到 {target_pct}%')
+            if give_up:
+                log(f'   注意：还有 {len(give_up)} 个方框打不开（免考之类），没参与核对')
+                log('   除了这些，能做的都满分了 —— 收工')
+            else:
+                log('🎉 全部满分，收工')
+            all_green = True
+            break
+
+        if pass_no >= max_passes:
+            log(f'已经做了 {pass_no} 遍；到 max_passes 上限，还有不满分的也先停')
+            break
+
+    stats['bank'] = solver.stats['bank']
+    stats['ai'] = solver.stats['ai']
+    stats['miss'] = solver.stats['miss']
+    stats['unmap'] = solver.stats.get('unmap', 0)
+    log(f'合计: {stats["passes"]} 遍 · 提交 {stats["submitted"]} · 变绿 {stats["done"]} · '
+        f'失败 {stats["failed"]} · {stats["questions"]} 道题 · 题库 {stats["bank"]} · '
+        f'AI {stats["ai"]} · 未命中 {stats["miss"]} · 映射失败 {stats["unmap"]}')
+    if stats['greens_checked']:
+        log(f'      核对绿色 {stats["greens_checked"]} 次，其中不满分 {stats["greens_bad"]} 个')
+    if stats['stopped']:
+        log('      被手动停止')
+    return stats
+
+
+# ══════════════════════════════════════════════════════════════════
+def main():
+    ap = argparse.ArgumentParser(description='智慧树独立答题程序（无注入）')
+    ap.add_argument('--config', default='config.json', help='配置文件')
+    ap.add_argument('--dry-run', action='store_true', help='只识别不点击')
+    ap.add_argument('--probe', action='store_true', help='诊断：打印读到什么')
+    ap.add_argument('--once', action='store_true', help='只处理当前一屏')
+    ap.add_argument('--mastery', action='store_true',
+                    help='知识点掌握度模式：方框 → 小测 → 提交 → 退回 → 下一个')
+    ap.add_argument('--limit', type=int, default=None,
+                    help='本次最多跑几个知识点（覆盖 mastery.limit_per_run）')
+    ap.add_argument('--calibrate-colors', action='store_true',
+                    help='打印每个方框的绿度，用来校准 绿/灰 阈值')
+    ap.add_argument('--yes', action='store_true',
+                    help='跳过开跑前的确认提示')
+    args = ap.parse_args()
+
+    cfg = load_config(args.config)
+    if args.dry_run:
+        cfg['dry_run'] = True
+    if args.mastery:
+        cfg['mode'] = 'mastery'
+
+    if args.calibrate_colors:
+        probe_colors(cfg)
+        return
+
+    if args.probe:
+        probe_mode(cfg)
+        return
+
+    # Ctrl+C 走"优雅收手"：把 stop 标志置起来，当前这一步做完就停，
+    # 而不是把鼠标扔在半路（正在答题时被硬中断，界面会停在半截状态）。
+    stop_flag = {'v': False}
+
+    def _on_sigint(signum, frame):
+        if stop_flag['v']:
+            raise KeyboardInterrupt        # 第二次按 = 立刻退
+        stop_flag['v'] = True
+        print('\n⏹ 收到 Ctrl+C，正在收手……（再按一次强制退出）', flush=True)
+
+    try:
+        signal.signal(signal.SIGINT, _on_sigint)
+    except Exception:
+        pass
+
+    mode = (cfg.get('mode') or 'exam').lower()
+    if mode in ('mastery', 'kp', '掌握度') and not cfg['dry_run'] and not args.yes:
+        print('即将开始「知识点掌握度」模式：')
+        print('  · 会自动点开方框、答题、**自动提交**、退回列表、继续下一个')
+        print('  · 提交不可逆；绿色（已完成）的方框会跳过')
+        print('  · 随时按 Ctrl+C 停止')
+        try:
+            if input('继续吗？[y/N] ').strip().lower() not in ('y', 'yes', '是'):
+                print('已取消')
+                return
+        except (EOFError, KeyboardInterrupt):
+            print('\n已取消')
+            return
+
+    run_mode(cfg, once=args.once, limit=args.limit,
+             should_stop=lambda: stop_flag['v'])
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,37 @@
+# ── 绝对不能进仓库的 ─────────────────────────────────────────
+# 用户的真实配置：里面是明文 DeepSeek key
+config.json
+# 运行日志 / 进度文件：含真实题目和答案
+ai_log.jsonl
+mastery_state.json
+bank.json
+# 打包产物：几十兆，还带着上面那些文件
+dist/
+build/
+runtime/
+
+# ── 密钥 / 凭据 ─────────────────────────────────────────────
+*.pem
+*.key
+secrets/
+.secrets/
+
+# ── Python ─────────────────────────────────────────────────
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.spec
+
+# ── 中转的运行数据 ──────────────────────────────────────────
+relay/codes.db
+relay/codes.db-wal
+relay/codes.db-shm
+relay/*.db
+
+# ── 系统杂物 ───────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
+@AutomationLog.txt

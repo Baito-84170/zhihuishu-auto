@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>单元测试（UIA 夹具）</title>
+<style>
+  html,body{margin:0;padding:0;background:#f2f3f5;
+    font-family:"Microsoft YaHei","PingFang SC",sans-serif;color:#303133;}
+  .wrap{max-width:1080px;margin:0 auto;background:#fff;min-height:100vh;padding:24px 40px 80px;}
+  .title{font-size:22px;font-weight:700;margin:8px 0 18px;}
+  .meta{display:flex;gap:90px;font-size:14px;color:#606266;margin-bottom:20px;}
+  .meta b{color:#303133;font-weight:400;}
+  .part{margin:26px 0 10px;font-size:17px;font-weight:700;}
+  .qno{display:inline-block;font-size:16px;color:#303133;margin:18px 0 8px;}
+  .badge{color:#f56c6c;font-size:15px;margin-left:2px;}
+  .score{color:#909399;font-size:15px;margin-left:8px;}
+  .stem{font-size:16px;line-height:1.9;margin:6px 0 16px;}
+  ul.opts{list-style:none;margin:0;padding:0;}
+  ul.opts li{display:flex;align-items:flex-start;margin:0 0 20px 24px;font-size:16px;line-height:1.7;}
+  ul.opts li .lbl{width:26px;flex:0 0 26px;color:#606266;}
+  ul.opts li .txt{flex:1 1 auto;}
+  ul.opts li.sel .lbl,ul.opts li.sel .txt{color:#409eff;font-weight:600;}
+  .bar{position:fixed;bottom:0;left:0;right:0;background:#fff;border-top:1px solid #ebeef5;
+       padding:14px 0;text-align:center;}
+  button{font-size:15px;padding:8px 22px;margin:0 10px;border-radius:4px;
+         border:1px solid #dcdfe6;background:#fff;cursor:pointer;}
+  button.primary{background:#409eff;border-color:#409eff;color:#fff;}
+  .hidden{display:none;}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="title">第三章单元测试</div>
+  <div class="meta">
+    <div>名称&nbsp;&nbsp;<b>夹具测试课</b></div>
+    <div>对应章节&nbsp;&nbsp;<b>第三章</b></div>
+    <div>总分数&nbsp;&nbsp;<b>6</b></div>
+  </div>
+  <div class="part">第1部分&nbsp;&nbsp;总题数: 3</div>
+
+  <!-- ============ 第 1 题 单选 ============ -->
+  <section class="q" data-idx="0">
+    <div><span class="qno">1</span><span class="badge">【单选题】</span><span class="score">(2分)</span></div>
+    <div class="stem">总体国家安全观的根本是（ ）。</div>
+    <ul class="opts">
+      <li data-k="A"><span class="lbl">A.</span><span class="txt">人民安全</span></li>
+      <li data-k="B"><span class="lbl">B.</span><span class="txt">政治安全</span></li>
+      <li data-k="C"><span class="lbl">C.</span><span class="txt">经济安全</span></li>
+      <li data-k="D"><span class="lbl">D.</span><span class="txt">军事安全</span></li>
+    </ul>
+  </section>
+
+  <!-- ============ 第 2 题 多选 ============ -->
+  <section class="q hidden" data-idx="1">
+    <div><span class="qno">2</span><span class="badge">【多选题】</span><span class="score">(2分)</span></div>
+    <div class="stem">以下属于总体国家安全观涵盖领域的有（ ）。</div>
+    <ul class="opts">
+      <li data-k="A"><span class="lbl">A.</span><span class="txt">政治安全</span></li>
+      <li data-k="B"><span class="lbl">B.</span><span class="txt">军事安全</span></li>
+      <li data-k="C"><span class="lbl">C.</span><span class="txt">网络安全</span></li>
+      <li data-k="D"><span class="lbl">D.</span><span class="txt">生态安全</span></li>
+    </ul>
+  </section>
+
+  <!-- ============ 第 3 题 判断（选项顺序故意颠倒：A=错 B=对） ============ -->
+  <section class="q hidden" data-idx="2">
+    <div><span class="qno">3</span><span class="badge">【判断题】</span><span class="score">(2分)</span></div>
+    <div class="stem">坚持党的领导是政治安全的重要组成部分。</div>
+    <ul class="opts">
+      <li data-k="A"><span class="lbl">A.</span><span class="txt">错</span></li>
+      <li data-k="B"><span class="lbl">B.</span><span class="txt">对</span></li>
+    </ul>
+  </section>
+
+  <div id="done" class="hidden" style="font-size:18px;margin-top:40px;color:#67c23a;">
+    —— 已到最后一题 ——
+  </div>
+</div>
+
+<div class="bar">
+  <button id="prev">上一题</button>
+  <button id="next" class="primary">下一题</button>
+  <button id="submit">提交作业</button>
+</div>
+
+<script>
+  var cur = 0, N = 3;
+  var secs = Array.prototype.slice.call(document.querySelectorAll('section.q'));
+
+  function render() {
+    secs.forEach(function (s, i) { s.classList.toggle('hidden', i !== cur); });
+    document.getElementById('done').classList.toggle('hidden', cur !== N - 1);
+    document.getElementById('prev').disabled = (cur === 0);
+    document.getElementById('next').disabled = (cur === N - 1);
+  }
+
+  document.getElementById('prev').onclick = function () { if (cur > 0) { cur--; render(); } };
+  document.getElementById('next').onclick = function () { if (cur < N - 1) { cur++; render(); } };
+  document.getElementById('submit').onclick = function () {
+    var out = [];
+    secs.forEach(function (s, i) {
+      var picked = Array.prototype.slice.call(s.querySelectorAll('li.sel')).map(function (li) {
+        return li.getAttribute('data-k');
+      });
+      out.push('第' + (i + 1) + '题: ' + (picked.join('') || '未答'));
+    });
+    alert('夹具提交结果\n' + out.join('\n'));
+  };
+
+  // 点击选项 —— 和智慧树一样：点整行切换选中
+  Array.prototype.forEach.call(document.querySelectorAll('ul.opts li'), function (li) {
+    li.onclick = function () { li.classList.toggle('sel'); };
+  });
+
+  render();
+</script>
+</body>
+</html>
