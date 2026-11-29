@@ -145,11 +145,17 @@
   }
   .wizard.hidden{display:none}
   .wcard{
-    width:min(700px,100%); max-height:100%; overflow:auto;
+    width:min(700px,100%); max-height:100%; overflow:auto; position:relative;
     background:var(--panel); border:1px solid var(--line); border-radius:16px;
     box-shadow:0 30px 90px rgba(0,0,0,.65); padding:26px;
   }
-  .wcard h2{margin:0 0 6px; font-size:17.5px; font-weight:650}
+  .wx{
+    position:absolute; top:12px; right:12px; width:30px; height:30px; padding:0;
+    border:0; border-radius:8px; background:transparent; color:#8b93a3;
+    font-size:20px; line-height:1; cursor:pointer;
+  }
+  .wx:hover{background:rgba(255,255,255,.07); color:#fff}
+  .wcard h2{margin:0 0 6px; font-size:17.5px; font-weight:650; padding-right:30px}
   .wcard .sub{color:var(--muted); font-size:12.5px; margin-bottom:20px; line-height:1.6}
   .choices{display:grid; gap:12px; grid-template-columns:1fr 1fr}
   .choice{
@@ -198,8 +204,7 @@
   .seg button.on{background:linear-gradient(180deg,#3a7bff,#2f63d8);color:#fff;
                  box-shadow:0 1px 4px rgba(58,123,255,.4)}
   .seg button.on:hover{transform:none}
-  #mLimit{width:58px;background:#1a1d24;border:0;border-radius:8px;color:#d7dae1;
-          font:inherit;font-size:12.5px;padding:6px 8px;text-align:center;
+  #mLimit{width:58px;background:#1a1d24;border:0;border-radius:8px;color:#d7dae1;          font:inherit;font-size:12.5px;padding:6px 8px;text-align:center;
           box-shadow:inset 0 1px 2px rgba(0,0,0,.5)}
 </style>
 </head>
@@ -283,6 +288,7 @@
 <!-- ══ 首次启动向导 ══ -->
 <div class="wizard hidden" id="wizard">
   <div class="wcard">
+    <button class="wx" id="wizard-close" title="关掉（之后可从底栏「重新配置 AI」再打开）">×</button>
     <h2>第一次用，先选 AI 走哪条路</h2>
     <div class="sub">
       答题必须调大模型，这是唯一需要花钱的地方。两条路任选，之后随时能在「重新配置」里换。
@@ -558,7 +564,7 @@
     for(const b of segEl.querySelectorAll('button[data-mode]')) b.disabled = !!s.busy;
 
     // 首次启动：AI 没配好就弹向导；配好了就关掉
-    if(s.setup && s.setup.needed && !wizardOpen) openWizard(s.setup);
+    if(s.setup && s.setup.needed && !wizardOpen && !wizardDismissed) openWizard(s.setup);
     if(s.setup && !s.setup.needed && wizardOpen) closeWizard();
 
     for(const b of btns){
@@ -590,6 +596,10 @@
   /* ── 首次启动向导 ── */
   const wizard = $('wizard');
   let wizardOpen = false;
+  let wizardDismissed = false;
+
+  const wclose = $('wizard-close');
+  if(wclose) wclose.onclick = function(){ closeWizard(); };
 
   // 作者自己部署的中转（DeepSeek key 在服务器上，客户端永远拿不到）
   const RELAY_BASE = 'http://47.98.124.252/relay/v1/chat/completions';
@@ -615,6 +625,7 @@
   function closeWizard(){
     wizard.classList.add('hidden');
     wizardOpen = false;
+    wizardDismissed = true;   // 手动关掉后别再自动弹，否则每 0.3 秒弹一次
   }
 
   async function submitSetup(payload, msgEl){
