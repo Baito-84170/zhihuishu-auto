@@ -1,0 +1,166 @@
+# -*- coding: utf-8 -*-
+"""
+出发布包：把最新代码塞进已有的便携目录，再压成 zip。
+
+为什么不重跑 build_portable.py：那会从 Python embeddable 包重新铺一遍运行时，
+要 TEMP 里留着 py-embed.zip，还得从本机复制二十来个第三方包，慢且脆。
+运行时几个月没变过，只需要更新我们自己那四个文件。
+
+    python pack_release.py
+"""
+import json
+import os
+import shutil
+import sys
+import zipfile
+
+sys.stdout.reconfigure(encoding='utf-8')
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUT = os.path.join(HERE, 'dist', 'ZHS-Assistant-Portable')
+DIST = os.path.join(HERE, 'dist')
+ZIP_NAME = '智慧树助手-免安装版'
+
+APP_FILES = ('zhs_desktop.py', 'zhs_web.py', 'zhs_standalone.py', 'webui.html')
+JUNK = ('ai_log.jsonl', 'mastery_state.json', 'result_page.txt',
+        'config.json.bak', '@AutomationLog.txt')
+
+README = """智慧树助手 · 免安装版
+====================================
+
+启动
+    双击  启动.cmd          （不弹黑框）
+    双击  排错启动.cmd      （起不来时用，能看到报错）
+
+    runtime\\ 里是内置的 Python，不用另装任何东西。
+    Win10/11 自带 WebView2，界面就是用它的。极少数精简系统没装的话，
+    排错启动.cmd 会告诉你去哪下载。
+
+第一次启动会问 AI 走哪条路
+    · 用我自己的 API key —— 免费。去 platform.deepseek.com 注册，
+      充 10 块够做上千道。key 只写在本机 config.json 里，不会上传。
+    · 买额度码 —— 5 元 / 300 次。扫码付款后把截图发给作者换一个
+      ZHS-XXXX-XXXX 的码，填进去就能用。
+
+    两种方式功能完全一样，区别只是模型的账算谁的。
+    以后想换：点界面底栏的「重新配置 AI」。
+
+怎么用
+    1. 浏览器打开智慧树的题目页（考试 / 作业 / 掌握度都行）
+    2. 点「扫描」—— 只读页面，不动鼠标，先确认识别对不对
+    3. 点「干跑」—— 算一遍计划给你看，还是不答题
+    4. 确认识别没问题，再点「开始」
+
+    跑起来别去点别的窗口。要停：
+      · 界面上的「终止」按钮
+      · Esc 键
+      · 把鼠标甩到屏幕左上角（pyautogui 的保险）
+
+两种模式
+    常规考试      一场考试/作业，逐屏答题、翻页，最后一题自动提交
+    知识点掌握度  掌握度页面上的一堆方框，每个是一份独立小测。
+                  程序滚到每个方框跟前、悬浮读百分比，不是 100% 就地重做，
+                  一趟跑完。
+
+必须知道的限制
+    · 只支持 Windows
+    · 浏览器窗口必须看得见，不能最小化、不能被别的窗口盖住
+    · 题目页必须是当前激活的那个标签页
+    · 只做客观题（单选/多选/判断），不支持作文和简答题
+    · 页面冒出验证码时会停手，交给人点
+
+文件
+    config.json    你的设置（API key / 额度码在这里）
+    bank.json      题库，做过一遍会慢慢攒起来
+    删除 config.json 会重新弹出首次向导
+"""
+
+
+def main():
+    if not os.path.isdir(OUT):
+        print(f'✗ 找不到 {OUT}\n  先跑一次 build_portable.py 把运行时铺好')
+        return 1
+    if not os.path.exists(os.path.join(OUT, 'runtime', 'pythonw.exe')):
+        print('✗ runtime\\pythonw.exe 不在，这个目录不完整')
+        return 1
+
+    print('=== 更新程序文件 ===')
+    for f in APP_FILES:
+        src = os.path.join(HERE, f)
+        if not os.path.exists(src):
+            print(f'✗ 缺 {f}')
+            return 1
+        shutil.copy2(src, os.path.join(OUT, f))
+        print(f'  {f:<20} {os.path.getsize(src)/1024:>8.1f} KB')
+
+    print('=== 重置为出厂配置（不带任何 key）===')
+    shutil.copy2(os.path.join(HERE, 'config.template.json'),
+                 os.path.join(OUT, 'config.json'))
+    with open(os.path.join(OUT, 'config.json'), encoding='utf-8') as f:
+        cfg = json.load(f)
+    ai = cfg.get('ai') or {}
+    print(f'  config.json: mode={ai.get("mode")!r} api_key={ai.get("api_key")!r} '
+          f'relay_code={ai.get("relay_code")!r}')
+    if ai.get('api_key') or ai.get('relay_code'):
+        print('  ✗ 模板里居然有凭据，停下')
+        return 1
+
+    with open(os.path.join(OUT, 'bank.json'), 'w', encoding='utf-8') as f:
+        f.write('{}')
+    with open(os.path.join(OUT, '使用说明.txt'), 'w', encoding='utf-8-sig') as f:
+        f.write(README)
+
+    print('=== 清掉不该发出去的东西 ===')
+    removed = []
+    for name in JUNK:
+        p = os.path.join(OUT, name)
+        if os.path.exists(p):
+            os.remove(p)
+            removed.append(name)
+    for root, dirs, _files in os.walk(OUT):
+        if '__pycache__' in dirs:
+            shutil.rmtree(os.path.join(root, '__pycache__'), ignore_errors=True)
+            removed.append(os.path.relpath(os.path.join(root, '__pycache__'), OUT))
+            dirs.remove('__pycache__')
+    print('  清掉:', removed or '（无）')
+
+    print('=== 打包 ===')
+    zip_path = os.path.join(DIST, ZIP_NAME)
+    if os.path.exists(zip_path + '.zip'):
+        os.remove(zip_path + '.zip')
+    shutil.make_archive(zip_path, 'zip', root_dir=DIST,
+                        base_dir=os.path.basename(OUT))
+    final = zip_path + '.zip'
+
+    print('=== 自检 ===')
+    import re
+    KEY_RE = re.compile(r'sk-[A-Za-z0-9]{20,}')     # 真 key 的形状，别拿裸 'sk-' 当条件
+    with zipfile.ZipFile(final) as z:
+        names = z.namelist()
+        bad = [n for n in names
+               if os.path.basename(n) in JUNK or n.endswith('.pyc')]
+        leaks = []
+        for n in names:
+            if not n.lower().endswith(('.json', '.py', '.html', '.txt', '.cmd', '.js')):
+                continue
+            try:
+                data = z.read(n).decode('utf-8', 'ignore')
+            except Exception:
+                continue
+            for m in KEY_RE.finditer(data):
+                leaks.append((n, m.group(0)))
+    print(f'  文件数: {len(names)}')
+    print(f'  体积  : {os.path.getsize(final)/1024/1024:.1f} MB')
+    print(f'  垃圾文件: {bad or "无"}')
+    if leaks:
+        print('  ✗ 发现疑似 key:')
+        for n, s in leaks:
+            print(f'      {n}: {s}')
+        return 1
+    print('  ✓ 没有任何 sk- 开头的字符串')
+    print(f'\n可以发出去的文件：\n  {final}')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
