@@ -203,6 +203,102 @@ def focus_window(hwnd):
         return False
 
 
+# ── 现场取证 / 最小化看门狗 ────────────────────────────────────────────────
+# 有台机器上窗口每 2~3 秒被最小化再还原一次（"在屏幕右边飞来飞去"）。
+# 本机复现不出来，代码里也没有任何对我们窗口调 minimize 的地方 ——
+# 只能是外部程序干的。所以先抓现场：被最小化那一刻谁在前台。
+def _win_title(hwnd):
+    try:
+        n = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
+        buf = ctypes.create_unicode_buffer(n + 1)
+        ctypes.windll.user32.GetWindowTextW(hwnd, buf, n + 1)
+        return buf.value
+    except Exception:
+        return ''
+
+
+def _win_proc(hwnd):
+    try:
+        pid = ctypes.c_ulong(0)
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return '', 0
+        h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid.value)
+        if not h:
+            return '?', pid.value
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = ctypes.c_ulong(1024)
+            if ctypes.windll.kernel32.QueryFullProcessImageNameW(
+                    h, 0, buf, ctypes.byref(size)):
+                return os.path.basename(buf.value), pid.value
+            return '?', pid.value
+        finally:
+            ctypes.windll.kernel32.CloseHandle(h)
+    except Exception:
+        return '?', 0
+
+
+def foreground_info():
+    """前台窗口是谁 —— 判断"是谁在最小化我们"的关键证据。"""
+    try:
+        hwnd = ctypes.windll.user32.GetForegroundWindow()
+        if not hwnd:
+            return '前台窗口=无'
+        title = _win_title(hwnd)
+        proc, pid = _win_proc(hwnd)
+        return f'前台窗口="{title[:60]}" 进程={proc} pid={pid}'
+    except Exception:
+        return '前台窗口=读取失败'
+
+
+def _is_minimized(hwnd):
+    try:
+        return bool(ctypes.windll.user32.IsIconic(hwnd))
+    except Exception:
+        return False
+
+
+def start_minimize_guard(console):
+    """反复被最小化时自动还原，并把现场写进日志。
+
+    只拦"反复"：第一次最小化可能是用户自己按了，尊重他；30 秒内又来一次，
+    就当成有人在跟我们抢，直接还原并记录当时的前台窗口。
+    """
+    if os.environ.get('ZHS_NO_MINIMIZE_GUARD'):
+        return None
+
+    def loop():
+        last = 0.0
+        while True:
+            time.sleep(0.8)
+            try:
+                if console.stop_event.is_set():
+                    return
+            except Exception:
+                pass
+            hwnd = find_own_window()
+            if not hwnd or not _is_minimized(hwnd):
+                continue
+            now = time.time()
+            repeated = (now - last) < 30.0
+            if repeated:
+                info = foreground_info()
+                try:
+                    ctypes.windll.user32.ShowWindow(hwnd, SW_RESTORE)
+                    set_topmost(hwnd, True)
+                    rlog(f'窗口又被最小化，已自动还原（连续第 N 次）。{info}')
+                except Exception as e:
+                    rlog(f'窗口被最小化，还原失败：{e}。{foreground_info()}')
+            else:
+                rlog('窗口被最小化（第一次，先不干预）。' + foreground_info())
+            last = now
+
+    t = threading.Thread(target=loop, daemon=True)
+    t.start()
+    return t
+
+
 def set_topmost(hwnd, on):
     u = ctypes.windll.user32
     u.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
@@ -616,6 +712,7 @@ def main():
 
         # 页面上的「置顶」开关 → 真实窗体（Win32，线程无关）
         def set_top(on):
+            rlog(f'界面请求置顶={bool(on)}')
             set_always_on_top(WINDOW_TITLE, bool(on))
 
         Handler.top_setter = set_top
@@ -637,19 +734,29 @@ def main():
 
         # 窗口到底有没有真的显示出来、什么时候被关 —— 这两条是判断
         # "窗口自己隐藏"到底是没显示、还是被别的窗口盖住的关键证据。
+        def _log_min():
+            rlog('窗口被最小化 ← ' + foreground_info())
+
         for ev_name, label in (('shown', '窗口已显示'),
                                ('loaded', '页面已加载'),
-                               ('closed', '窗口已关闭'),
-                               ('minimized', '窗口被最小化'),
-                               ('restored', '窗口已还原')):
+                               ('closed', '窗口已关闭')):
             try:
                 ev = getattr(window.events, ev_name, None)
                 if ev is not None:
                     ev += (lambda *a, _l=label: rlog(_l))
             except Exception:
                 pass
+        try:
+            window.events.minimized += (lambda *a: _log_min())
+        except Exception:
+            pass
+        try:
+            window.events.restored += (lambda *a: rlog('窗口已还原（事件）'))
+        except Exception:
+            pass
 
         rlog(f'原生窗已创建 {w}x{h} @ ({x},{y})，开始 webview.start()')
+        start_minimize_guard(console)
         webview.start(debug=args.debug)
         rlog('webview.start() 返回，窗口已关闭')
     except Exception as e:
