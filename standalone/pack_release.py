@@ -27,7 +27,7 @@ APP_FILES = ('zhs_desktop.py', 'zhs_web.py', 'zhs_standalone.py', 'webui.html',
 CMD_FILES = ('启动.cmd', '排错启动.cmd', '环境自检.cmd')
 JUNK = ('ai_log.jsonl', 'mastery_state.json', 'result_page.txt',
         'config.json.bak', '@AutomationLog.txt', '启动失败.log', 'selfcheck.log',
-        'last_error.log')
+        'last_error.log', '运行日志.log')
 
 README = """智慧树助手 · 免安装版
 ====================================

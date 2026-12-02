@@ -34,6 +34,9 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 WINDOW_TITLE = '智慧树答题'
 FAIL_LOG = os.path.join(HERE, '启动失败.log')
+RUN_LOG = os.path.join(HERE, '运行日志.log')
+MUTEX_NAME = 'Local\\ZhsAssistant-SingleInstance'
+_MUTEX_HANDLE = None
 
 # Windows 窗口置顶：直接改扩展样式，不经过 pywebview。
 # 为什么不直接用 window.on_top = True —— 那要跨线程回到 UI 线程，
@@ -43,8 +46,162 @@ HWND_NOTOPMOST = ctypes.c_void_p(-2)
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 SWP_NOACTIVATE = 0x0010
+GWL_EXSTYLE = -20
+WS_EX_TOPMOST = 0x8
+SW_RESTORE = 9
+SPI_GETWORKAREA = 0x0030
+ERROR_ALREADY_EXISTS = 183
 
 CREATE_NEW_CONSOLE = 0x00000010
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [('left', ctypes.c_long), ('top', ctypes.c_long),
+                ('right', ctypes.c_long), ('bottom', ctypes.c_long)]
+
+
+def rlog(*a):
+    """运行日志：出问题时让用户直接把文件发过来，不用猜。"""
+    line = time.strftime('%Y-%m-%d %H:%M:%S ') + ' '.join(str(x) for x in a)
+    say(line)
+    try:
+        with open(RUN_LOG, 'a', encoding='utf-8') as f:
+            f.write(line + '\n')
+    except Exception:
+        pass
+
+
+def app_version():
+    try:
+        with open(os.path.join(HERE, 'VERSION'), encoding='utf-8') as f:
+            return f.read().strip() or '?'
+    except Exception:
+        return '?'
+
+
+# ── 单实例 ─────────────────────────────────────────────────────────────────
+# 双击两次 = 两个进程 = 两个都置顶的窗口，一个盖一个，看起来就是窗口
+# "自己消失"又在旁边冒出来。用命名互斥体挡住第二个。
+def acquire_single_instance():
+    global _MUTEX_HANDLE
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        _MUTEX_HANDLE = k32.CreateMutexW(None, False, MUTEX_NAME)
+        return k32.GetLastError() != ERROR_ALREADY_EXISTS
+    except Exception:
+        return True          # 拿不到互斥体就别拦用户
+
+
+# ── 找窗口 ─────────────────────────────────────────────────────────────────
+# 不再用 FindWindowW(类名, 精确标题)：页面里的 <title> 会覆盖标题栏，
+# 精确匹配就永远找不到，置顶开关会莫名其妙失效。
+# 改成"标题前缀 + 可选进程过滤"，两种模式（原生窗 / Edge 窗口）都能命中。
+def _enum_windows(prefix, pid=None):
+    u = ctypes.windll.user32
+    out = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def cb(hwnd, _lparam):
+        try:
+            if not u.IsWindowVisible(hwnd):
+                return True
+            if pid is not None:
+                p = ctypes.c_ulong()
+                u.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+                if p.value != pid:
+                    return True
+            n = u.GetWindowTextLengthW(hwnd)
+            if n <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(n + 1)
+            u.GetWindowTextW(hwnd, buf, n + 1)
+            if buf.value.startswith(prefix):
+                out.append(hwnd)
+        except Exception:
+            pass
+        return True
+
+    try:
+        u.EnumWindows(cb, 0)
+    except Exception:
+        pass
+    return out
+
+
+def find_own_window(title=WINDOW_TITLE):
+    hits = _enum_windows(title, pid=os.getpid())
+    if hits:
+        return hits[0]
+    hits = _enum_windows(title)          # Edge 窗口不在本进程里
+    return hits[0] if hits else 0
+
+
+def find_any_instance_window():
+    hits = _enum_windows(WINDOW_TITLE)
+    return hits[0] if hits else 0
+
+
+def focus_window(hwnd):
+    try:
+        u = ctypes.windll.user32
+        u.ShowWindow(hwnd, SW_RESTORE)
+        u.SetForegroundWindow(hwnd)
+        return True
+    except Exception:
+        return False
+
+
+def set_topmost(hwnd, on):
+    u = ctypes.windll.user32
+    u.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                               ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                               ctypes.c_uint]
+    u.SetWindowPos.restype = ctypes.c_bool
+    if not u.SetWindowPos(hwnd, HWND_TOPMOST if on else HWND_NOTOPMOST,
+                          0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE):
+        raise ctypes.WinError()
+
+
+def set_always_on_top(title, on):
+    hwnd = find_own_window(title) or find_any_instance_window()
+    if not hwnd:
+        raise RuntimeError('找不到窗口句柄')
+    set_topmost(hwnd, bool(on))
+
+
+def is_always_on_top(title=WINDOW_TITLE):
+    hwnd = find_own_window(title)
+    if not hwnd:
+        return None
+    ex = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+    return bool(ex & WS_EX_TOPMOST)
+
+
+# ── 窗口摆位 ───────────────────────────────────────────────────────────────
+# 高 DPI 或副屏上，用 GetSystemMetrics 直接减，算出来可能在屏幕外：
+# 用户看到的就是"窗口只露一条边"甚至完全看不见。改成按工作区夹紧。
+def _work_area():
+    try:
+        r = _RECT()
+        if ctypes.windll.user32.SystemParametersInfoW(SPI_GETWORKAREA, 0,
+                                                      ctypes.byref(r), 0):
+            return r.left, r.top, r.right - r.left, r.bottom - r.top
+    except Exception:
+        pass
+    return 0, 0, 1920, 1040
+
+
+def window_geometry():
+    """返回 (x, y, w, h)，保证整窗落在工作区内。"""
+    wa_x, wa_y, wa_w, wa_h = _work_area()
+    w = max(560, min(790, wa_w - 80))
+    h = max(430, min(630, wa_h - 80))
+    x = wa_x + wa_w - w - 40
+    y = wa_y + 60
+    x = max(wa_x, min(x, wa_x + wa_w - w))
+    y = max(wa_y, min(y, wa_y + wa_h - h))
+    return x, y, w, h
 
 
 def _msgbox(text, title, flags):
@@ -97,37 +254,6 @@ def say(*a):
         print(*a)
     except Exception:
         pass
-
-
-def set_always_on_top(title, on):
-    u = ctypes.windll.user32
-    u.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
-                               ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                               ctypes.c_uint]
-    u.SetWindowPos.restype = ctypes.c_bool
-    hwnd = u.FindWindowW(None, title)
-    if not hwnd:
-        raise RuntimeError('找不到窗口句柄')
-    if not u.SetWindowPos(hwnd, HWND_TOPMOST if on else HWND_NOTOPMOST,
-                          0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE):
-        raise ctypes.WinError()
-
-
-def is_always_on_top(title):
-    u = ctypes.windll.user32
-    hwnd = u.FindWindowW(None, title)
-    if not hwnd:
-        return None
-    ex = u.GetWindowLongW(hwnd, -20)      # GWL_EXSTYLE
-    return bool(ex & 0x8)                 # WS_EX_TOPMOST
-
-
-def _screen_size():
-    try:
-        u = ctypes.windll.user32
-        return u.GetSystemMetrics(0), u.GetSystemMetrics(1)
-    except Exception:
-        return 1920, 1080
 
 
 def _safe_shutdown(httpd):
@@ -230,16 +356,15 @@ def _find_browser_exe():
     return None
 
 
-def _launch_app_window(url, w, h, sw):
+def _launch_app_window(url, w, h, x, y):
     exe = _find_browser_exe()
     if not exe:
         return None
-    x = max(0, sw - w - 40)
     argv = [
         exe,
         f'--app={url}',
         f'--window-size={w},{h}',
-        f'--window-position={x},60',
+        f'--window-position={x},{y}',
         '--no-first-run',
         '--no-default-browser-check',
     ]
@@ -251,10 +376,9 @@ def _launch_app_window(url, w, h, sw):
 
 
 def _window_handle(title):
-    try:
-        return ctypes.windll.user32.FindWindowW(None, title)
-    except Exception:
-        return 0
+    """Edge 窗口不在本进程，按标题前缀找。"""
+    hits = _enum_windows(title)
+    return hits[0] if hits else 0
 
 
 def _wait_app_window(title, timeout=12.0):
@@ -269,11 +393,10 @@ def _wait_app_window(title, timeout=12.0):
 
 def _run_app_window(port, httpd, console, reason):
     """用 Edge/Chrome 的 --app 窗口顶替原生窗。成功接管返回 True。"""
-    sw, sh = _screen_size()
-    w, h = 790, 630
+    x, y, w, h = window_geometry()
     url = f'http://127.0.0.1:{port}/?shell=pywebview'   # 这个壳会显示「置顶」开关
 
-    proc = _launch_app_window(url, w, h, sw)
+    proc = _launch_app_window(url, w, h, x, y)
     if proc is None:
         return False
     if not _wait_app_window(PAGE_TITLE):
@@ -282,6 +405,7 @@ def _run_app_window(port, httpd, console, reason):
         except Exception:
             pass
         return False
+    rlog(f'Edge 兼容窗口已接管 pid={proc.pid} 位置=({x},{y}) 尺寸={w}x{h}')
 
     # 置顶开关接上：页面上那个开关 → Win32（跟原生窗模式同一套代码）
     def set_top(on):
@@ -359,11 +483,30 @@ def main():
                     help='不开原生窗口，界面用默认浏览器（原生窗起不来时的兜底）')
     args = ap.parse_args()
 
+    # ---- 单实例：双击两次不再叠出两个抢置顶的窗口 ----
+    if not acquire_single_instance():
+        hwnd = find_any_instance_window()
+        rlog(f'已有实例在运行，本次不再开窗 pid={os.getpid()} 找到窗口={bool(hwnd)}')
+        if hwnd:
+            focus_window(hwnd)
+            _notify('已经在运行了',
+                    '智慧树助手已经开着一个窗口，已帮你切过去。\n\n'
+                    '重复打开会叠出多个都置顶的窗口，互相顶，'
+                    '看起来就像窗口自己在乱跳 —— 所以这里只保留一个。')
+        else:
+            _notify('已经在运行了',
+                    '智慧树助手已经在运行，但没找到它的窗口。\n'
+                    '它可能被最小化到任务栏，或者还卡在启动中。')
+        return
+
+    rlog(f'=== 启动 v{app_version()} pid={os.getpid()} 参数={vars(args)} ===')
+
     console = Console(args.config)
     Handler.console = console
 
     httpd, port = serve(args.port)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    rlog(f'HTTP 服务就绪 127.0.0.1:{port}')
 
     # ---- 显式要求浏览器模式 ----
     if args.browser:
@@ -381,15 +524,16 @@ def main():
             except Exception:
                 pass
 
-        sw, sh = _screen_size()
-        w, h = 790, 630
+        x, y, w, h = window_geometry()
+        wa = _work_area()
+        rlog(f'工作区={wa} 窗口位置=({x},{y}) 尺寸={w}x{h}')
         url = f'http://127.0.0.1:{port}/?shell=pywebview'
 
         window = webview.create_window(
             WINDOW_TITLE,
             url=url,
             width=w, height=h,
-            x=max(0, sw - w - 40), y=60,
+            x=x, y=y,
             min_size=(560, 430),
             resizable=True,
             background_color='#0d0e12',

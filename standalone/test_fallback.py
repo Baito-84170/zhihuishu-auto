@@ -166,7 +166,8 @@ class AppPopen:
 
 subprocess.Popen = AppPopen
 try:
-    p = d._launch_app_window('http://127.0.0.1:8899/?shell=pywebview', 790, 630, 1920)
+    p = d._launch_app_window('http://127.0.0.1:8899/?shell=pywebview',
+                             790, 630, 1090, 60)
 finally:
     subprocess.Popen = real_popen
 
@@ -175,7 +176,7 @@ argv = app_cap['argv']
 ok(any(a.startswith('--app=http://127.0.0.1:8899/?shell=pywebview') for a in argv),
    '--app 指向带 shell=pywebview 的地址')
 ok('--window-size=790,630' in argv, '--window-size 正确')
-ok(any(a.startswith('--window-position=') for a in argv), '给了 --window-position')
+ok('--window-position=1090,60' in argv, '--window-position 用传进来的坐标')
 ok(os.path.basename(argv[0]).lower() in ('msedge.exe', 'chrome.exe'),
    f'用的是 Edge/Chrome：{os.path.basename(argv[0])}')
 
