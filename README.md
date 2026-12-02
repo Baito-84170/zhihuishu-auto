@@ -3,6 +3,9 @@
 一个不注入浏览器的智慧树自动答题工具。读屏靠 Windows UIA（只读无障碍树），
 点击靠真实鼠标事件 —— 页面上不加任何脚本、不改网络请求，所以不会碰前端的反作弊检测。
 
+**[⬇ 下载免安装包（21 MB）](https://github.com/Baito-84170/zhihuishu-auto/releases/latest)**
+—— 解压双击 `启动.cmd`，不需要装 Python。
+
 > 这里只介绍 `standalone/` 这个独立版。更细的技术说明见
 > [standalone/README.md](standalone/README.md)。
 
