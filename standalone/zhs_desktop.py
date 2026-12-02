@@ -61,10 +61,19 @@ class _RECT(ctypes.Structure):
 
 
 def rlog(*a):
-    """运行日志：出问题时让用户直接把文件发过来，不用猜。"""
+    """运行日志：出问题时让用户直接把文件发过来，不用猜。
+
+    超过 200KB 就滚一次，不要无限长；但绝不在这里清空 ——
+    清空了就没法判断"是不是又开了第二份"。
+    """
     line = time.strftime('%Y-%m-%d %H:%M:%S ') + ' '.join(str(x) for x in a)
     say(line)
     try:
+        if os.path.exists(RUN_LOG) and os.path.getsize(RUN_LOG) > 200 * 1024:
+            try:
+                os.replace(RUN_LOG, RUN_LOG + '.old')
+            except Exception:
+                pass
         with open(RUN_LOG, 'a', encoding='utf-8') as f:
             f.write(line + '\n')
     except Exception:
@@ -140,6 +149,48 @@ def find_own_window(title=WINDOW_TITLE):
 def find_any_instance_window():
     hits = _enum_windows(WINDOW_TITLE)
     return hits[0] if hits else 0
+
+
+def close_stale_windows(wait=3.0):
+    """关掉"旧版本"留下的窗口。
+
+    互斥体只能拦住新进程，拦不住之前版本已经在跑的 pythonw ——
+    v1.0.0/v1.0.1 没有互斥体，那些进程还活着、窗口也还置顶，
+    于是仍然互相顶，看起来还是"窗口在飞"。启动时先把它们收干净。
+    """
+    u = ctypes.windll.user32
+    mine = os.getpid()
+    stale = {}
+    for hwnd in _enum_windows(WINDOW_TITLE):
+        p = ctypes.c_ulong()
+        try:
+            u.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+        except Exception:
+            continue
+        if p.value and p.value != mine:
+            stale.setdefault(p.value, []).append(hwnd)
+
+    if not stale:
+        return 0
+
+    rlog(f'发现 {len(stale)} 个旧实例窗口 pid={sorted(stale)}，准备关掉')
+    WM_CLOSE = 0x0010
+    for hwnds in stale.values():
+        for hwnd in hwnds:
+            try:
+                u.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+            except Exception:
+                pass
+
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        if not _enum_windows(WINDOW_TITLE):
+            break
+        time.sleep(0.2)
+
+    left = len(_enum_windows(WINDOW_TITLE))
+    rlog(f'旧实例清理完成，还剩 {left} 个同类窗口')
+    return len(stale)
 
 
 def focus_window(hwnd):
@@ -485,7 +536,14 @@ def main():
 
     # ---- 单实例：双击两次不再叠出两个抢置顶的窗口 ----
     if not acquire_single_instance():
-        hwnd = find_any_instance_window()
+        # 另一个实例可能刚拿到锁、窗口还没建好，等它一下再判断
+        hwnd = 0
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            hwnd = find_any_instance_window()
+            if hwnd:
+                break
+            time.sleep(0.3)
         rlog(f'已有实例在运行，本次不再开窗 pid={os.getpid()} 找到窗口={bool(hwnd)}')
         if hwnd:
             focus_window(hwnd)
@@ -496,10 +554,24 @@ def main():
         else:
             _notify('已经在运行了',
                     '智慧树助手已经在运行，但没找到它的窗口。\n'
-                    '它可能被最小化到任务栏，或者还卡在启动中。')
+                    '它可能被最小化到任务栏，或者卡在启动中。'
+                    '实在不行用任务管理器结束 pythonw.exe 再试。')
         return
 
+    # ---- 收掉之前版本遗留的窗口（它们没有互斥体，拦不住）----
+    stale = close_stale_windows()
+
     rlog(f'=== 启动 v{app_version()} pid={os.getpid()} 参数={vars(args)} ===')
+    if stale:
+        threading.Thread(
+            target=_notify,
+            args=('清理了旧窗口',
+                  f'发现 {stale} 个之前启动留下的窗口（旧版本还在后台跑），已帮你关掉。\n\n'
+                  '那些旧进程没有"只开一个"的限制，窗口又都是置顶的，'
+                  '会互相顶 —— 你之前看到的"窗口自己隐藏、在右边飞来飞去"就是这个。\n\n'
+                  '现在只剩当前这一个窗口。'),
+            daemon=True,
+        ).start()
 
     console = Console(args.config)
     Handler.console = console
@@ -563,8 +635,23 @@ def main():
         except Exception:
             pass
 
-        say(f'桌面版启动：窗口 {w}×{h}，置顶已开，内部接口 127.0.0.1:{port}')
+        # 窗口到底有没有真的显示出来、什么时候被关 —— 这两条是判断
+        # "窗口自己隐藏"到底是没显示、还是被别的窗口盖住的关键证据。
+        for ev_name, label in (('shown', '窗口已显示'),
+                               ('loaded', '页面已加载'),
+                               ('closed', '窗口已关闭'),
+                               ('minimized', '窗口被最小化'),
+                               ('restored', '窗口已还原')):
+            try:
+                ev = getattr(window.events, ev_name, None)
+                if ev is not None:
+                    ev += (lambda *a, _l=label: rlog(_l))
+            except Exception:
+                pass
+
+        rlog(f'原生窗已创建 {w}x{h} @ ({x},{y})，开始 webview.start()')
         webview.start(debug=args.debug)
+        rlog('webview.start() 返回，窗口已关闭')
     except Exception as e:
         import traceback
         tb = traceback.format_exc()

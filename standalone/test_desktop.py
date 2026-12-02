@@ -75,6 +75,14 @@ ok(isinstance(d._enum_windows('绝不存在的标题前缀-xyz'), list),
 ok(d._enum_windows('绝不存在的标题前缀-xyz') == [],
    '匹配不到的标题返回空列表')
 
+# ------------------------------------------------------------ 旧实例清理
+real_enum = d._enum_windows
+d._enum_windows = lambda *a, **k: []
+try:
+    ok(d.close_stale_windows(wait=0.1) == 0, '没有旧窗口时 close_stale_windows 返回 0')
+finally:
+    d._enum_windows = real_enum
+
 # ------------------------------------------------------------ 版本 / 日志
 ver = d.app_version()
 ok(ver[0].isdigit() and ver.count('.') == 2, f'读到版本号 v{ver}')
