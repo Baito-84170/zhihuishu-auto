@@ -78,8 +78,49 @@ def main():
     except Exception as e:
         ok = False
         say(f'  [FAIL] clr: {type(e).__name__}: {e}')
-        say('         需要 .NET Framework 4.7.2+，Win10/11 自带；'
-            '装过精简版系统的可能要单独装')
+        # 真凶往往藏在 cause 链里（ClrLoader.dll 加载失败、找不到 CLR ...）
+        depth = 0
+        cur = e
+        while cur is not None and depth < 5:
+            inner = getattr(cur, '__cause__', None) or getattr(cur, '__context__', None)
+            if inner is None or inner is cur:
+                break
+            cur = inner
+            depth += 1
+            say(f'         原因{depth}: {type(cur).__name__}: {cur}')
+        say('         需要 .NET Framework 4.7.2+（Win10/11 自带），'
+            '并且要有 VC++ 2015-2022 x64 运行库')
+        say('         pythonnet 起不来时，程序会自动改用浏览器模式，功能不受影响')
+    say('')
+
+    say('--- pythonnet 的运行时文件 ---')
+    try:
+        import pythonnet
+        pn = os.path.dirname(pythonnet.__file__)
+        for rel in (('runtime', 'Python.Runtime.dll'),
+                    ('cli', 'Python.Runtime.dll')):
+            p = os.path.join(pn, *rel)
+            if os.path.exists(p):
+                say(f'  [OK]   {rel[0]}/{rel[1]}  {os.path.getsize(p)} 字节')
+                break
+        else:
+            say('  [!!]   没找到 Python.Runtime.dll')
+    except Exception as e:
+        say(f'  [??]   {type(e).__name__}: {e}')
+    try:
+        import clr_loader
+        cl = os.path.dirname(clr_loader.__file__)
+        hits = []
+        for root, _d, fs in os.walk(cl):
+            for f in fs:
+                if f.lower().endswith('.dll'):
+                    hits.append(os.path.relpath(os.path.join(root, f), cl))
+        for rel in hits:
+            say(f'  [OK]   clr_loader/{rel}')
+        if not hits:
+            say('  [!!]   clr_loader 里没有 DLL')
+    except Exception as e:
+        say(f'  [??]   {type(e).__name__}: {e}')
     say('')
 
     say('--- WebView2 运行时（界面靠它）---')
