@@ -5,6 +5,10 @@ config.json
 ai_log.jsonl
 mastery_state.json
 bank.json
+# 启动排错的现场文件
+启动失败.log
+selfcheck.log
+last_error.log
 # 打包产物：几十兆，还带着上面那些文件
 dist/
 build/

@@ -21,20 +21,33 @@ OUT = os.path.join(HERE, 'dist', 'ZHS-Assistant-Portable')
 DIST = os.path.join(HERE, 'dist')
 ZIP_NAME = '智慧树助手-免安装版'
 
-APP_FILES = ('zhs_desktop.py', 'zhs_web.py', 'zhs_standalone.py', 'webui.html')
+APP_FILES = ('zhs_desktop.py', 'zhs_web.py', 'zhs_standalone.py', 'webui.html',
+             'selfcheck.py')
+CMD_FILES = ('启动.cmd', '排错启动.cmd', '环境自检.cmd')
 JUNK = ('ai_log.jsonl', 'mastery_state.json', 'result_page.txt',
-        'config.json.bak', '@AutomationLog.txt')
+        'config.json.bak', '@AutomationLog.txt', '启动失败.log', 'selfcheck.log',
+        'last_error.log')
 
 README = """智慧树助手 · 免安装版
 ====================================
 
 启动
     双击  启动.cmd          （不弹黑框）
-    双击  排错启动.cmd      （起不来时用，能看到报错）
+    双击  排错启动.cmd      （起不来时用，会先自检再启动，报错留在窗口里）
+    双击  环境自检.cmd      （只检查环境不启动，结果写进 selfcheck.log）
 
     runtime\\ 里是内置的 Python，不用另装任何东西。
-    Win10/11 自带 WebView2，界面就是用它的。极少数精简系统没装的话，
-    排错启动.cmd 会告诉你去哪下载。
+    Win10/11 自带 WebView2，界面就是用它的。
+
+打不开 / 闪一下就没了
+    程序自己崩的时候会弹一个提示框，并把原因写进同目录的  启动失败.log。
+    按这个顺序排查：
+      1. 环境自检.cmd —— 哪一项标 FAIL 就是哪一项缺
+      2. 排错启动.cmd —— 完整 traceback 直接显示在窗口里
+      3. 把 启动失败.log / selfcheck.log 发给作者
+    最常见的两个坑：
+      · WebView2 没装（精简系统/没装过 Edge）→ 微软官网下「常青独立安装程序 x64」
+      · VC++ 2015-2022 x64 运行库缺失 → 装完重启
 
 第一次启动会问 AI 走哪条路
     · 用我自己的 API key —— 免费。去 platform.deepseek.com 注册，
@@ -92,6 +105,18 @@ def main():
             return 1
         shutil.copy2(src, os.path.join(OUT, f))
         print(f'  {f:<20} {os.path.getsize(src)/1024:>8.1f} KB')
+
+    print('=== 更新启动脚本 ===')
+    for f in CMD_FILES:
+        src = os.path.join(HERE, f)
+        if not os.path.exists(src):
+            print(f'✗ 缺 {f}')
+            return 1
+        with open(src, encoding='ascii') as fh:
+            body = fh.read()
+        with open(os.path.join(OUT, f), 'w', encoding='ascii', newline='\r\n') as fh:
+            fh.write(body)
+        print(f'  {f:<20} {len(body):>8} 字符')
 
     print('=== 重置为出厂配置（不带任何 key）===')
     shutil.copy2(os.path.join(HERE, 'config.template.json'),

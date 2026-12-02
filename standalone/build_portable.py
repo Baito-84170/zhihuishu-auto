@@ -44,39 +44,20 @@ PACKAGES = [
 SKIP_DIRS = {'__pycache__', 'test', 'tests'}
 
 # 我们自己要带过去的文件
-APP_FILES = ['zhs_desktop.py', 'zhs_web.py', 'zhs_standalone.py', 'webui.html']
+APP_FILES = ['zhs_desktop.py', 'zhs_web.py', 'zhs_standalone.py', 'webui.html',
+             'selfcheck.py']
+CMD_FILES = ['启动.cmd', '排错启动.cmd', '环境自检.cmd']
 
-LAUNCH_SILENT = '''@echo off
-rem Pure ASCII on purpose: cmd.exe mis-decodes UTF-8 batch files.
-cd /d "%~dp0"
-if not exist "runtime\\pythonw.exe" goto :broken
-start "" "%~dp0runtime\\pythonw.exe" "%~dp0zhs_desktop.py"
-exit /b 0
-:broken
-echo.
-echo  [!] runtime\\pythonw.exe not found. Unzip the whole folder.
-pause
-exit /b 1
-'''
-
-LAUNCH_DEBUG = '''@echo off
-rem Pure ASCII. Shows errors in a console - use this when the silent launcher
-rem does nothing at all.
-cd /d "%~dp0"
-set PYTHONUTF8=1
-set PYTHONIOENCODING=utf-8
-"%~dp0runtime\\python.exe" "%~dp0zhs_desktop.py"
-echo.
-echo  --- exited with %errorlevel% ---
-pause
-'''
+LAUNCH_SILENT = None   # 已改为读实体文件 启动.cmd
+LAUNCH_DEBUG = None    # 已改为读实体文件 排错启动.cmd
 
 README = """智慧树答题 · 免安装版
 ====================================
 
 启动
     双击  启动.cmd          （不弹黑框）
-    双击  排错启动.cmd      （起不来时用，能看到报错）
+    双击  排错启动.cmd      （起不来时用，会先自检再启动，能看到完整报错）
+    双击  环境自检.cmd      （只检查环境，不启动，结果写进 selfcheck.log）
 
 第一次用
     1. 编辑同目录的 config.json，确认 "ai"."api_key" 是你的 key
@@ -104,6 +85,15 @@ README = """智慧树答题 · 免安装版
 依赖
     WebView2 Runtime（Win10/11 和装过 Edge 的机器基本都有）
     .NET Framework 4.8（Win10 1809+ 自带）
+    VC++ 2015-2022 x64 运行库（大部分机器已有）
+
+打不开 / 闪一下就没了
+    1. 先双击  环境自检.cmd ，看哪一项是 FAIL（结果也写进 selfcheck.log）
+    2. 再双击  排错启动.cmd ，它会把完整报错留在窗口里
+    3. 程序自己崩溃时会在同目录留下  启动失败.log ，同时弹一个提示框
+    最常见的两个原因：
+      · WebView2 没装 → 去微软官网下「常青独立安装程序 x64」
+      · VC++ 运行库缺失 → 装 VC++ 2015-2022 x64 后重启
 
 免责
     仅用于学习和研究。
@@ -187,9 +177,13 @@ def main():
 
     log('=== 写启动脚本 ===')
     # 文件名带中文没问题（内容是纯 ASCII，cmd 不会乱码）
-    for name, body in (('启动.cmd', LAUNCH_SILENT), ('排错启动.cmd', LAUNCH_DEBUG)):
-        p = os.path.join(OUT, name)
-        with open(p, 'w', encoding='ascii', newline='\r\n') as f:
+    # 内容以 standalone/ 下的实体文件为准，不再内嵌字符串，免得两边不同步
+    for name in CMD_FILES:
+        src = os.path.join(HERE, name)
+        dst = os.path.join(OUT, name)
+        with open(src, encoding='ascii') as f:
+            body = f.read()
+        with open(dst, 'w', encoding='ascii', newline='\r\n') as f:
             f.write(body)
 
     total = sum(os.path.getsize(os.path.join(r, fn))
