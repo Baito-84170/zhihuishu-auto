@@ -40,6 +40,15 @@ PACKAGES = [
     'PIL', 'bottle', 'proxy_tools',
     'typing_extensions', 'packaging', 'setuptools',
     'pygetwindow', 'pyrect', 'pyperclip',
+    # clr 是 pythonnet 装的 shim（site-packages/clr.py，就 5 行），
+    # 没有它 import clr 直接 ModuleNotFoundError，pywebview 会报
+    # "You must have pythonnet installed"。
+    # cffi / pycparser / _cffi_backend 是 clr_loader 的硬依赖：clr_loader.netfx
+    # 里 import cffi，缺了它 pythonnet 会抛
+    # "Failed to create a default .NET runtime ... netfx" —— 看起来像没装 .NET，
+    # 实际是打包漏了 cffi。_cffi_backend 是编译好的 .pyd，别漏。
+    # 这两个坑都漏过，见 CHANGELOG。
+    'clr', 'cffi', 'pycparser', '_cffi_backend',
 ]
 SKIP_DIRS = {'__pycache__', 'test', 'tests'}
 
@@ -108,7 +117,8 @@ def log(*a):
 
 
 def copy_package(name, src_roots, dst_sp):
-    """目录包整块复制；单文件包（bottle.py / typing_extensions.py）单独处理。"""
+    """目录包整块复制；单文件包（bottle.py）和编译扩展（_cffi_backend*.pyd）单独处理。"""
+    import glob
     for root in src_roots:
         src_dir = os.path.join(root, name)
         if os.path.isdir(src_dir):
@@ -122,6 +132,15 @@ def copy_package(name, src_roots, dst_sp):
             if not os.path.exists(dst_py):
                 shutil.copy2(src_py, dst_py)
             return True
+        # 编译扩展：_cffi_backend.cp314-win_amd64.pyd 这种，名字待 ABI 后缀
+        for pat in (name + '*.pyd', name + '*.so', name + '*.pyd.*'):
+            hits = glob.glob(os.path.join(root, pat))
+            if hits:
+                for h in hits:
+                    dst_ext = os.path.join(dst_sp, os.path.basename(h))
+                    if not os.path.exists(dst_ext):
+                        shutil.copy2(h, dst_ext)
+                return True
     return False
 
 
@@ -150,8 +169,11 @@ def main():
         f.write('.\n')
         f.write('..\n')                       # 让 zhs_desktop.py 能被 import
         f.write('Lib\\site-packages\n')        # 依赖库
-        f.write('import site\n')
-    log(f'  ._pth 已改写: {pth_name}')
+        # 绝对不要打开 import site：那会把 %APPDATA%\Python\...\site-packages
+        # 也塞进 sys.path，于是开发机上"跑得通"的包，到干净机器上就缺模块。
+        # clr.py 就是这么被漏掉的 —— 本机从用户目录读到了，别人机器上直接崩。
+        f.write('#import site\n')
+    log(f'  ._pth 已改写: {pth_name}（已禁用用户 site-packages，保证环境干净）')
 
     log('=== 复制依赖库 ===')
     src_roots = [

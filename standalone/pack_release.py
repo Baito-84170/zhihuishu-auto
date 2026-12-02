@@ -11,6 +11,7 @@
 import json
 import os
 import shutil
+import subprocess
 import sys
 import zipfile
 
@@ -22,7 +23,7 @@ DIST = os.path.join(HERE, 'dist')
 ZIP_NAME = '智慧树助手-免安装版'
 
 APP_FILES = ('zhs_desktop.py', 'zhs_web.py', 'zhs_standalone.py', 'webui.html',
-             'selfcheck.py')
+             'selfcheck.py', 'VERSION')
 CMD_FILES = ('启动.cmd', '排错启动.cmd', '环境自检.cmd')
 JUNK = ('ai_log.jsonl', 'mastery_state.json', 'result_page.txt',
         'config.json.bak', '@AutomationLog.txt', '启动失败.log', 'selfcheck.log',
@@ -93,6 +94,14 @@ README = """智慧树助手 · 免安装版
 """
 
 
+def read_version():
+    try:
+        with open(os.path.join(HERE, 'VERSION'), encoding='utf-8') as f:
+            return f.read().strip() or '0.0.0'
+    except Exception:
+        return '0.0.0'
+
+
 def main():
     if not os.path.isdir(OUT):
         print(f'✗ 找不到 {OUT}\n  先跑一次 build_portable.py 把运行时铺好')
@@ -136,8 +145,32 @@ def main():
 
     with open(os.path.join(OUT, 'bank.json'), 'w', encoding='utf-8') as f:
         f.write('{}')
+    ver = read_version()
     with open(os.path.join(OUT, '使用说明.txt'), 'w', encoding='utf-8-sig') as f:
-        f.write(README)
+        f.write(f'v{ver}\n' + README)
+
+    # ---------- 关键闸门：包里的依赖必须真的在包里 ----------
+    # 之前这里没有检查，clr.py / cffi 漏打包，本地因为能读到
+    # %APPDATA%\Python\...\site-packages 所以"一切正常"，
+    # 换台干净机器就直接 ModuleNotFoundError。现在不过就出不了包。
+    print('=== 包完整性闸门（禁用用户 site-packages）===')
+    py = os.path.join(OUT, 'runtime', 'python.exe')
+    env = dict(os.environ)
+    env['PYTHONNOUSERSITE'] = '1'
+    env['PYTHONIOENCODING'] = 'utf-8'
+    env.pop('PYTHONPATH', None)
+    p = subprocess.run([py, os.path.join(OUT, 'selfcheck.py'), '--package-only'],
+                       cwd=OUT, env=env, capture_output=True, text=True,
+                       encoding='utf-8', errors='replace')
+    tail = [ln for ln in (p.stdout or '').splitlines() if '[FAIL]' in ln or '结论' in ln]
+    for ln in tail:
+        print('  ' + ln.strip())
+    if p.returncode != 0:
+        print('  ✗ 包不完整，停下。完整输出：')
+        print(p.stdout or '')
+        print(p.stderr or '')
+        return 1
+    print('  ✓ 依赖全部来自包内')
 
     print('=== 清掉不该发出去的东西 ===')
     removed = []

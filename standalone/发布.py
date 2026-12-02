@@ -27,10 +27,36 @@ except Exception:
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 DIST = os.path.join(HERE, 'dist')
+VERSION_FILE = os.path.join(HERE, 'VERSION')
 ZIP_CN = '智慧树助手-免安装版.zip'
 ZIP_ASCII = 'ZHS-Assistant-Portable.zip'
-DEFAULT_TAG = 'v1.0.0'
 IDENTITY = ('Baito-84170', 'Baito-84170@users.noreply.github.com')
+REPO_SLUG = 'Baito-84170/zhihuishu-auto'
+
+
+def read_version():
+    try:
+        with open(VERSION_FILE, encoding='utf-8') as f:
+            return f.read().strip() or '1.0.0'
+    except Exception:
+        return '1.0.0'
+
+
+def bump_patch(ver):
+    """1.0.1 -> 1.0.2；只有两段就补成三段。"""
+    parts = ver.split('.')
+    while len(parts) < 3:
+        parts.append('0')
+    try:
+        parts[2] = str(int(parts[2]) + 1)
+    except Exception:
+        parts[2] = '1'
+    return '.'.join(parts[:3])
+
+
+def write_version(ver):
+    with open(VERSION_FILE, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(ver + '\n')
 
 
 class Fail(Exception):
@@ -84,15 +110,40 @@ def auto_message(files):
 def main():
     ap = argparse.ArgumentParser(description='一键发布')
     ap.add_argument('-m', '--message', default='', help='提交信息')
+    ap.add_argument('-F', '--message-file', default='',
+                    help='从 UTF-8 文件读提交信息（PowerShell 直接传中文会被 cp936 搞坏）')
     ap.add_argument('--no-upload', action='store_true', help='不上传 Release 资产')
     ap.add_argument('--dry-run', action='store_true', help='只预演')
-    ap.add_argument('--tag', default='', help=f'Release 标签，默认 {DEFAULT_TAG}')
+    ap.add_argument('--version', default='', help='指定版本号，默认自动 +0.0.1')
+    ap.add_argument('--no-bump', action='store_true', help='不改版本号，沿用当前 VERSION')
     args = ap.parse_args()
+
+    if args.message_file:
+        with open(args.message_file, encoding='utf-8') as f:
+            args.message = f.read().strip()
+    if not args.message:
+        print('  ! 提交信息为空，将由改动文件自动生成')
 
     if not os.path.isdir(os.path.join(REPO, '.git')):
         raise Fail(f'{REPO} 不是 git 仓库')
 
-    tag = args.tag or git_out('describe', '--tags', '--abbrev=0') or DEFAULT_TAG
+    # ---------- 0. 版本号 ----------
+    step('0/5 版本号')
+    cur = read_version()
+    if args.version:
+        new = args.version.lstrip('vV')
+    elif args.no_bump:
+        new = cur
+    else:
+        new = bump_patch(cur)
+    tag = 'v' + new
+    changed_ver = new != cur
+    print(f'  当前 {cur}  ->  本次 {new}   （标签 {tag}）')
+    if args.dry_run:
+        print('  （预演不写文件）')
+    elif changed_ver:
+        write_version(new)
+        print('  VERSION 已更新')
 
     # ---------- 1. 打包 ----------
     step('1/5 打包免安装版')
@@ -142,10 +193,21 @@ def main():
     if args.no_upload:
         print('  --no-upload，跳过')
     elif args.dry_run:
-        print(f'  会往 {tag} 覆盖上传 {ZIP_ASCII}')
+        print(f'  会往 {tag} 覆盖上传 {ZIP_ASCII}（标签不存在就先建）')
     else:
+        rc, _ = run(['gh', 'release', 'view', tag, '--repo', REPO_SLUG],
+                    quiet=True, check=False)
+        if rc != 0:
+            notes = (args.message.strip() or f'{tag} 免安装包') + \
+                    '\n\n解压后双击 `启动.cmd`，不需要装 Python。'
+            run(['gh', 'release', 'create', tag, '--repo', REPO_SLUG,
+                 '--title', f'{tag} · 免安装版', '--target', 'master',
+                 '--notes', notes])
+            print(f'  新建 Release {tag}')
+        else:
+            print(f'  Release {tag} 已存在，覆盖资产')
         run(['gh', 'release', 'upload', tag, zip_en,
-             '--repo', 'Baito-84170/zhihuishu-auto', '--clobber'])
+             '--repo', REPO_SLUG, '--clobber'])
 
     # ---------- 5. 校验 ----------
     step('5/5 校验')
@@ -158,6 +220,7 @@ def main():
     run(['git', 'fetch', 'origin', '--quiet'], quiet=True)
     remote = git_out('rev-parse', 'origin/master')
     same_head = local == remote
+    print(f'  版本        v{read_version()}')
     print(f'  本地 HEAD  {local[:12]}')
     print(f'  远端 HEAD  {remote[:12]}  {"一致" if same_head else "不一致 ✗"}')
 
