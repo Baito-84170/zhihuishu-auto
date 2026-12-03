@@ -52,7 +52,13 @@ except ImportError:
 
 try:
     import pyautogui
-    pyautogui.FAILSAFE = True   # 鼠标甩到左上角可紧急停止
+    # 不用 pyautogui 自带的 FAILSAFE。
+    # 它的判定只有一条：光标正好落在 (0,0) 就抛 FailSafeException。
+    # 在换过分辨率 / 多屏 / 高 DPI 的机器上，我们自己 SetCursorPos 到某个
+    # 越界坐标时会被系统夹到 (0,0)，于是下一句 pyautogui 调用直接炸 ——
+    # 用户根本没碰鼠标，却"触发紧急停止"。实测在第二台机器上必现。
+    # 现在改成自己判：光标在左上角**连续停留**才算，见 corner_guard()。
+    pyautogui.FAILSAFE = False
     pyautogui.PAUSE = 0.05
 except ImportError:
     print('缺少依赖: pip install pyautogui')
@@ -281,7 +287,11 @@ def preflight_quota(cfg, log=print):
         return True
 
     left = q.get('left')
-    QUOTA_LIVE.update({'left': left, 'total': q.get('total')})
+    QUOTA_LIVE.update({'left': left, 'total': q.get('total'),
+                       'master': bool(q.get('master'))})
+    if q.get('master') or left == -1:
+        log('💰 作者码：额度无限，不扣次数')
+        return True
     if left == 0:
         log('⛔ 这个码的额度已经用完了（0 次）—— 先别跑')
         log('   买新码，或点底栏「重新配置 AI」换成自己的 key')
@@ -1331,7 +1341,10 @@ class Solver:
                 live = r.headers.get('X-Quota-Left')
                 if live is not None:
                     try:
-                        QUOTA_LIVE['left'] = int(live)
+                        _left = int(live)
+                        QUOTA_LIVE['left'] = _left
+                        # -1 = 作者码，无限，界面上显示 ∞
+                        QUOTA_LIVE['master'] = _left < 0
                     except Exception:
                         pass
                 j = json.loads(r.read().decode('utf-8'))
@@ -2685,6 +2698,78 @@ def is_visible(tile):
     if in_dead_zone(y):
         return False
     return True
+
+
+# ══════════════════════════════════════════════════════════════════
+#  紧急停止：光标在左上角"停留"才算
+# ══════════════════════════════════════════════════════════════════
+CORNER_PX = 3         # 距左上角多少像素内算"在角上"
+CORNER_HOLD = 0.6     # 连续停留多久算"真的要停"
+CORNER_SAMPLE = 0.15  # 采样间隔
+
+
+def cursor_pos():
+    try:
+        x, y = pyautogui.position()
+        return int(x), int(y)
+    except Exception:
+        return None
+
+
+def at_corner(pos=None):
+    p = pos if pos is not None else cursor_pos()
+    if not p:
+        return False
+    return p[0] <= CORNER_PX and p[1] <= CORNER_PX
+
+
+def start_corner_guard(stop_event, log=None):
+    """
+    光标在左上角连续停留 CORNER_HOLD 秒 → 停机。
+
+    为什么不用 pyautogui 的 FAILSAFE：它只看"这一瞬间光标在不在 (0,0)"。
+    换过分辨率/多屏/高 DPI 的机器上，我们自己的 SetCursorPos 会被系统
+    夹到 (0,0)，紧接着下一句 pyautogui 调用就抛 FailSafeException ——
+    用户一根手指都没碰鼠标，却"触发了紧急停止"。
+
+    现在只认"停留 + 位置不变"：路过一两帧不算，要按住不放才算，
+    而且会把当时的光标坐标写进日志，方便判断是谁动的。
+    """
+    def loop():
+        since = None
+        last = None
+        while True:
+            time.sleep(CORNER_SAMPLE)
+            try:
+                if stop_event.is_set():
+                    return
+            except Exception:
+                return
+            p = cursor_pos()
+            if p is None:
+                continue
+            if at_corner(p):
+                if since is None:
+                    since = time.time()
+                    last = p
+                elif time.time() - since >= CORNER_HOLD and p == last:
+                    try:
+                        stop_event.set()
+                    except Exception:
+                        pass
+                    if log:
+                        log(f'⏹ 鼠标停在左上角 {CORNER_HOLD:.1f} 秒，已停止'
+                            f'（光标 {p[0]},{p[1]}）')
+                    return
+                else:
+                    last = p
+            else:
+                since = None
+                last = None
+
+    t = threading.Thread(target=loop, daemon=True)
+    t.start()
+    return t
 
 
 def wheel(notches, x, y):

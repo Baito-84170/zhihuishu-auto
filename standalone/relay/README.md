@@ -98,3 +98,19 @@ python test_relay2.py
 所以它做不了计费，只能算"有个门槛"。现在换成一码一额 + SQLite 持久化。
 
 那个共享码 `f29f7afc…` 已经随这次替换一起失效了。
+
+## 作者码（MASTER_CODES）
+
+作者本人用的码：**不扣次数、不受全站日上限限制**。
+只存在服务端的 `/etc/zhs-relay.env`：
+
+```
+MASTER_CODES=ZHS-XXXX-XXXX
+```
+
+多个用逗号隔开。客户端里一个字节都没有 —— 客户端只是把用户打的字
+当普通额度码发上来，认不认是服务端说了算，所以逆向客户端也拿不到它。
+
+`/v1/quota` 对作者码返回 `{"left": -1, "master": true}`，
+界面上额度那格显示 `∞ 无限`；转发响应头 `X-Quota-Left: -1`。
+改完记得 `systemctl restart zhs-relay`。

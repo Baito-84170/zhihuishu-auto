@@ -48,6 +48,18 @@ GLOBAL_DAILY_CAP = int(os.environ.get('GLOBAL_DAILY_CAP', '3000'))
 MAX_TOKENS_CAP = int(os.environ.get('MAX_TOKENS_CAP', '1200'))
 TIMEOUT = float(os.environ.get('TIMEOUT', '30'))
 
+# 作者码：不扣额度、不受日上限限制。
+# 只存在服务端环境变量里，客户端包里一个字节都没有 —— 客户端只是把用户
+# 打的字当普通额度码发上来，认不认是这里说了算。就算有人把客户端翻个底朝天，
+# 也拿不到它。多个用逗号隔开：MASTER_CODES=ZHS-XXXX-YYYY,ZHS-ZZZZ-9999
+MASTER_CODES = {c.strip().upper()
+                for c in (os.environ.get('MASTER_CODES') or '').split(',')
+                if c.strip()}
+
+
+def is_master(code):
+    return bool(MASTER_CODES) and (code or '').strip().upper() in MASTER_CODES
+
 
 def log(*a):
     print(time.strftime('%H:%M:%S'), *a, flush=True)
@@ -176,6 +188,9 @@ class Handler(BaseHTTPRequestHandler):
             code = self._code()
             if not code:
                 return self._json({'error': 'missing_code'}, 401)
+            if is_master(code):
+                return self._json({'code': code, 'total': -1, 'used': 0,
+                                   'left': -1, 'master': True, 'note': '作者'})
             info = STORE.get(code)
             if not info:
                 return self._json({'error': 'invalid_code'}, 401)
@@ -194,7 +209,10 @@ class Handler(BaseHTTPRequestHandler):
                 'error': 'missing_code',
                 'hint': '在向导里填额度码，客户端会以 Authorization: Bearer 发出'}, 401)
 
-        if GLOBAL_DAILY_CAP > 0 and STORE.today_count() >= GLOBAL_DAILY_CAP:
+        master = is_master(code)
+
+        if (not master) and GLOBAL_DAILY_CAP > 0 and \
+                STORE.today_count() >= GLOBAL_DAILY_CAP:
             log('全站日上限到了', GLOBAL_DAILY_CAP)
             return self._json({'error': 'global_cap',
                                'hint': '全站今日额度用完，明天再试或用自己的 key'}, 503)
@@ -219,7 +237,10 @@ class Handler(BaseHTTPRequestHandler):
         payload['max_tokens'] = min(want or MAX_TOKENS_CAP, MAX_TOKENS_CAP)
         payload.setdefault('stream', False)
 
-        ok, info = STORE.take(code)
+        if master:
+            ok, info = True, {'total': -1, 'used': 0, 'left': -1}
+        else:
+            ok, info = STORE.take(code)
         if not ok:
             if info['error'] == 'invalid_code':
                 return self._json({'error': 'invalid_code',
@@ -244,6 +265,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header('Content-Type', 'application/json; charset=utf-8')
             self.send_header('Content-Length', str(len(data)))
+            # 作者码不报余量：-1 表示无限，客户端显示 ∞
             self.send_header('X-Quota-Left', str(left))
             self.send_header('Cache-Control', 'no-store')
             self.end_headers()

@@ -539,10 +539,16 @@
       qw.classList.toggle('hidden', !s.quota);
       if(s.quota){
         const left = s.quota.left, total = s.quota.total;
-        qv.textContent = (left === null || left === undefined)
-          ? '待确认' : (left + ' / ' + total);
-        qv.style.color = (left === 0) ? '#ff7a7a'
-                        : (left !== null && left !== undefined && left < 30) ? '#ffc65c' : '';
+        if(s.quota.master || left === -1){
+          // 作者码：不扣次数
+          qv.textContent = '∞ 无限';
+          qv.style.color = '#8ce5a2';
+        } else {
+          qv.textContent = (left === null || left === undefined)
+            ? '待确认' : (left + ' / ' + total);
+          qv.style.color = (left === 0) ? '#ff7a7a'
+                          : (left !== null && left !== undefined && left < 30) ? '#ffc65c' : '';
+        }
       }
     }
 

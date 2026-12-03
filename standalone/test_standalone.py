@@ -798,6 +798,30 @@ for _q, _name in ((_j1, 'A.错/B.对'), (_j2, 'A.对/B.错')):
 eq("'F' 当 False 用，不当选项 F", [o['label'] for o in Z.targets_for(_j1, 'F')], ['错'])
 eq('乱答不加映射', Z.targets_for(_j1, '不知道'), [])
 
+print('\n[33] 作者码：额度无限')
+_saved_fetch = Z.fetch_quota
+try:
+    Z.fetch_quota = lambda cfg, timeout=6: {'left': -1, 'total': -1,
+                                            'master': True}
+    eq('作者码不被"额度用完"拦下',
+       Z.preflight_quota({'ai': {'mode': 'author'}}, log=lambda *a: None), True)
+    eq('作者码会写进 QUOTA_LIVE.master', Z.quota_live().get('master'), True)
+
+    Z.fetch_quota = lambda cfg, timeout=6: {'left': 0, 'total': 300}
+    eq('额度 0 依然拦下',
+       Z.preflight_quota({'ai': {'mode': 'author'}}, log=lambda *a: None), False)
+
+    Z.fetch_quota = lambda cfg, timeout=6: {'left': 292, 'total': 300}
+    eq('普通码正常放行',
+       Z.preflight_quota({'ai': {'mode': 'author'}}, log=lambda *a: None), True)
+finally:
+    Z.fetch_quota = _saved_fetch
+
+# 作者码必须能通过向导的格式校验（ZHS-XXXX-XXXX），否则前端就把它挡了
+import re as _re
+_CODE_RE = _re.compile(r'^ZHS-[A-Z0-9]{4}-[A-Z0-9]{4}$')
+eq('作者码格式能过前端校验', bool(_CODE_RE.match('ZHS-ABCD-2345')), True)
+
 print('\n' + '=' * 52)
 print(f'通过 {PASS} / 失败 {FAIL} / 共 {PASS + FAIL}')
 print('=' * 52)

@@ -172,7 +172,11 @@ class Console:
         total = base.get('total')
         if total is None:
             total = live.get('total')
-        return {'left': left, 'total': total, 'used': base.get('used')}
+        # 作者码：left=-1 / master=True → 界面显示 ∞
+        master = bool(live.get('master') or base.get('master')
+                      or (left is not None and left < 0))
+        return {'left': left, 'total': total, 'used': base.get('used'),
+                'master': master}
 
     def clear(self):
         with self._lock:
@@ -358,6 +362,9 @@ class Console:
         ok = True
         try:
             self._refresh_window()
+            # 急停改由我们自己判：光标在左上角**停留** 0.6 秒才算。
+            # pyautogui 自带 FAILSAFE 已被关掉（换分辨率的机器上会误触发）。
+            core.start_corner_guard(self.stop_event, self.log)
             fn()
         except Exception as e:
             ok = False
