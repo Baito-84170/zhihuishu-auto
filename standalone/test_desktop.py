@@ -88,6 +88,12 @@ info = d.foreground_info()
 ok('前台窗口' in info, f'foreground_info 可用：{info[:40]}…')
 ok(d._win_title(0) == '', '_win_title(无效句柄) 返回空串')
 ok(d._is_minimized(0) is False, '_is_minimized(无效句柄) 返回 False')
+ok('python' in d.tasklist_snapshot(), 'tasklist_snapshot 能读进程')
+snap = d.visible_windows_snapshot(5)
+ok(isinstance(snap, str) and len(snap) > 0, 'visible_windows_snapshot 有输出')
+ok('\u200b' not in snap and '\ufeff' not in snap, '快照里没有零宽字符')
+ok(d._clean_text('\u200babc\u200d', 10) == 'abc', '_clean_text 清掉零宽字符')
+ok(d._clean_text('x' * 100, 10) == 'x' * 10, '_clean_text 按长度截断')
 
 os.environ['ZHS_NO_MINIMIZE_GUARD'] = '1'
 ok(d.start_minimize_guard(None) is None, 'ZHS_NO_MINIMIZE_GUARD 可关闭看门狗')

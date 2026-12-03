@@ -674,11 +674,25 @@ eq('visible_names 只留屏幕内的', Z.visible_names([
     {'name': 'b', 'cx': 100, 'cy': -999928},
 ]), ('a',))
 eq('空列表就是空的', Z.visible_names([]), ())
+# 这两条以前把坐标写死成 1080p（y=1075 死区 / y=2005 屏幕外），
+# 换台机器或改一下分辨率就红。现在按当前屏幕推导。
+_sw, _sh = Z.screen_size()
+_band = Z.taskbar_band()
+if _band:
+    _dead_y = _band[0] + 2
+else:
+    _wa = Z.work_area()
+    _dead_y = (_wa[3] if _wa else _sh) + 2
 eq('任务栏死区里的不算可见',
-   Z.is_visible({'name': 'c', 'x': 0, 'y': 1070, 'w': 10, 'h': 10, 'cx': 5, 'cy': 1075}),
+   Z.is_visible({'name': 'c', 'x': 0, 'y': _dead_y - 5, 'w': 10, 'h': 10,
+                 'cx': 5, 'cy': _dead_y}),
    False)
+eq('死区上方的算可见',
+   Z.is_visible({'name': 'c2', 'x': 0, 'y': 100, 'w': 10, 'h': 10, 'cx': 5, 'cy': 100}),
+   True)
 eq('屏幕外的不算可见',
-   Z.is_visible({'name': 'd', 'x': 0, 'y': 2000, 'w': 10, 'h': 10, 'cx': 5, 'cy': 2005}),
+   Z.is_visible({'name': 'd', 'x': 0, 'y': _sh + 400, 'w': 10, 'h': 10,
+                 'cx': 5, 'cy': _sh + 400}),
    False)
 eq('没有可见方框时 grid_anchor 返回 None', Z.grid_anchor([]), None)
 _an = Z.grid_anchor([

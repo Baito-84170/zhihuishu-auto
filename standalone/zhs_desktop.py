@@ -207,6 +207,17 @@ def focus_window(hwnd):
 # 有台机器上窗口每 2~3 秒被最小化再还原一次（"在屏幕右边飞来飞去"）。
 # 本机复现不出来，代码里也没有任何对我们窗口调 minimize 的地方 ——
 # 只能是外部程序干的。所以先抓现场：被最小化那一刻谁在前台。
+def _clean_text(s, limit=60):
+    """窗口标题里什么都有：零宽空格、控制字符、emoji。
+    写日志前清一遍，免得日志文件或控制台编码炸掉。"""
+    try:
+        s = ''.join(ch for ch in s
+                    if ch.isprintable() and ch not in '\u200b\u200c\u200d\ufeff')
+    except Exception:
+        s = ''
+    return s[:limit]
+
+
 def _win_title(hwnd):
     try:
         n = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
@@ -245,9 +256,9 @@ def foreground_info():
         hwnd = ctypes.windll.user32.GetForegroundWindow()
         if not hwnd:
             return '前台窗口=无'
-        title = _win_title(hwnd)
+        title = _clean_text(_win_title(hwnd))
         proc, pid = _win_proc(hwnd)
-        return f'前台窗口="{title[:60]}" 进程={proc} pid={pid}'
+        return f'前台窗口="{_clean_text(title)}" 进程={proc} pid={pid}'
     except Exception:
         return '前台窗口=读取失败'
 
@@ -259,17 +270,55 @@ def _is_minimized(hwnd):
         return False
 
 
-def start_minimize_guard(console):
-    """反复被最小化时自动还原，并把现场写进日志。
+def visible_windows_snapshot(limit=20):
+    """当前所有可见窗口（标题+进程）。用来找出是谁在动我们的窗口。"""
+    rows = []
+    for hwnd in _enum_windows(''):
+        title = _clean_text(_win_title(hwnd), 40)
+        proc, pid = _win_proc(hwnd)
+        if not title and not proc:
+            continue
+        rows.append(f'{title or "(无标题)"}[{proc}:{pid}]')
+        if len(rows) >= limit:
+            break
+    return ' | '.join(rows) if rows else '(读不到)'
 
-    只拦"反复"：第一次最小化可能是用户自己按了，尊重他；30 秒内又来一次，
-    就当成有人在跟我们抢，直接还原并记录当时的前台窗口。
+
+def tasklist_snapshot():
+    """当前还有几个 python/pythonw 在跑 —— 僵尸进程是最常见的外部干扰源。"""
+    try:
+        import subprocess
+        p = subprocess.run(['tasklist', '/fo', 'csv', '/nh'],
+                           capture_output=True, timeout=6)
+        text = (p.stdout or b'').decode('gbk', 'replace')
+        rows = [ln for ln in text.splitlines()
+                if 'python.exe' in ln.lower() or 'pythonw.exe' in ln.lower()]
+        if not rows:
+            return '没有其它 python 进程'
+        pids = []
+        for ln in rows[:12]:
+            parts = [x.strip('"') for x in ln.split('","')]
+            if len(parts) >= 2:
+                pids.append(f'{parts[0]}#{parts[1]}')
+        return f'{len(rows)} 个 python 进程: ' + ', '.join(pids)
+    except Exception as e:
+        return f'(读取失败 {type(e).__name__})'
+
+
+def start_minimize_guard(console, max_fight=5):
+    """窗口被外部反复最小化时的处置。
+
+    先还原两次（如果是偶发误触就没事）；30 秒里被压到第 max_fight 次，
+    说明是某个后台程序在跟我们抢 —— 继续对抗只会让窗口一直闪，
+    所以停下来、留证据、告诉用户去找谁。
     """
     if os.environ.get('ZHS_NO_MINIMIZE_GUARD'):
         return None
 
     def loop():
         last = 0.0
+        hits = 0
+        gave_up = False
         while True:
             time.sleep(0.8)
             try:
@@ -281,18 +330,38 @@ def start_minimize_guard(console):
             if not hwnd or not _is_minimized(hwnd):
                 continue
             now = time.time()
-            repeated = (now - last) < 30.0
-            if repeated:
-                info = foreground_info()
+            if (now - last) > 30.0:
+                hits = 0                      # 跨过 30 秒窗口就重新计数
+            hits += 1
+            last = now
+
+            if hits == 1:
+                rlog('窗口被最小化（第一次，先不干预）。' + foreground_info())
+                continue
+
+            if gave_up:
+                continue
+
+            if hits < max_fight:
                 try:
                     ctypes.windll.user32.ShowWindow(hwnd, SW_RESTORE)
                     set_topmost(hwnd, True)
-                    rlog(f'窗口又被最小化，已自动还原（连续第 N 次）。{info}')
+                    rlog(f'窗口又被最小化，已还原（第 {hits} 次）。' + foreground_info())
                 except Exception as e:
-                    rlog(f'窗口被最小化，还原失败：{e}。{foreground_info()}')
-            else:
-                rlog('窗口被最小化（第一次，先不干预）。' + foreground_info())
-            last = now
+                    rlog(f'还原失败：{e}。' + foreground_info())
+                continue
+
+            # 有人一直在压 —— 别闪了，留证据然后收手
+            gave_up = True
+            rlog(f'窗口在 30 秒内被最小化 {hits} 次，判定为外部程序干扰，停止对抗')
+            rlog('  当时的前台: ' + foreground_info())
+            rlog('  可见窗口: ' + visible_windows_snapshot())
+            rlog('  进程: ' + tasklist_snapshot())
+            try:
+                ctypes.windll.user32.ShowWindow(hwnd, SW_RESTORE)
+                set_topmost(hwnd, True)
+            except Exception:
+                pass
 
     t = threading.Thread(target=loop, daemon=True)
     t.start()
@@ -628,6 +697,8 @@ def main():
     ap.add_argument('--debug', action='store_true', help='开 WebView2 开发者工具')
     ap.add_argument('--browser', action='store_true',
                     help='不开原生窗口，界面用默认浏览器（原生窗起不来时的兜底）')
+    ap.add_argument('--no-top', action='store_true',
+                    help='不置顶启动（排查"窗口被外部最小化"时用）')
     args = ap.parse_args()
 
     # ---- 单实例：双击两次不再叠出两个抢置顶的窗口 ----
@@ -658,6 +729,7 @@ def main():
     stale = close_stale_windows()
 
     rlog(f'=== 启动 v{app_version()} pid={os.getpid()} 参数={vars(args)} ===')
+    rlog('进程: ' + tasklist_snapshot())
     if stale:
         threading.Thread(
             target=_notify,
@@ -697,6 +769,9 @@ def main():
         rlog(f'工作区={wa} 窗口位置=({x},{y}) 尺寸={w}x{h}')
         url = f'http://127.0.0.1:{port}/?shell=pywebview'
 
+        want_top = not (args.no_top or os.environ.get('ZHS_NO_TOPMOST'))
+        rlog(f'置顶启动={want_top}')
+
         window = webview.create_window(
             WINDOW_TITLE,
             url=url,
@@ -705,7 +780,7 @@ def main():
             min_size=(560, 430),
             resizable=True,
             background_color='#0d0e12',
-            on_top=True,            # ← 真·置顶，默认开
+            on_top=want_top,        # ← 真·置顶，默认开
             text_select=True,
             confirm_close=False,
         )
