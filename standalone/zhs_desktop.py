@@ -379,6 +379,102 @@ def set_topmost(hwnd, on):
         raise ctypes.WinError()
 
 
+def window_rect(hwnd):
+    """窗口在屏幕上的矩形 (l, t, r, b)，拿不到返回 None。"""
+    try:
+        r = _RECT()
+        if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(r)):
+            return (r.left, r.top, r.right, r.bottom)
+    except Exception:
+        pass
+    return None
+
+
+def _rect_far(rect, mine, tol=160):
+    """窗口跑得离"原位"太远了吗（比容差还远）。"""
+    if not rect or not mine:
+        return False
+    dx = abs(rect[0] - mine[0])
+    dy = abs(rect[1] - mine[1])
+    return dx > tol or dy > tol
+
+
+def _is_max_or_off(rect, mine):
+    """被最大化 / 被拉到屏幕外 —— 这两种也算"位置被抢了"。"""
+    if not rect or not mine:
+        return False
+    w = rect[2] - rect[0]
+    h = rect[3] - rect[1]
+    w0 = mine[2] - mine[0]
+    h0 = mine[3] - mine[1]
+    # 明显变大（最大化）或者整块跑到可视区外
+    if w > w0 * 1.35 or h > h0 * 1.35:
+        return True
+    sw, sh = _work_area()[2], _work_area()[3]
+    return rect[2] < 0 or rect[3] < 0 or rect[0] > sw or rect[1] > sh
+
+
+def start_window_guard(console):
+    """
+    守住本窗口的位置。
+
+    **这才是"乱飞"的真正原因**：程序在动浏览器窗口的时候
+    （`ScreenReader.bring_to_front()` / `maximize()`），`FindWindowW` 之类
+    的句柄一旦拿到我们这个壳的 hwnd，就会把壳也 SW_MAXIMIZE / SW_MINIMIZE
+    一遍 —— 看起来就是小窗在右边上来下去地飞。两台笔记本都这样，说明跟
+    具体机器无关，是我们自己动的手。
+
+    这里做两件事：
+      1. 每 1 秒记一次位置，被移动/被最大化/被最小化就立刻摆回去
+      2. 每次纠正都写日志（带 hwnd 和矩形），下次能一眼看出是谁干的
+    """
+    def loop():
+        time.sleep(1.5)                       # 等窗口自己摆好位置
+        hwnd = find_own_window()
+        base = window_rect(hwnd)
+        rlog(f'位置守卫启动 hwnd={hwnd} 原位={base}')
+        fixed = 0
+        while True:
+            time.sleep(1.0)
+            try:
+                if console.stop_event.is_set():
+                    return
+            except Exception:
+                pass
+            if not hwnd or not ctypes.windll.user32.IsWindow(hwnd):
+                hwnd = find_own_window()
+                if not hwnd:
+                    continue
+                base = window_rect(hwnd)
+                continue
+            rect = window_rect(hwnd)
+            iconic = _is_minimized(hwnd)
+            moved = _rect_far(rect, base)
+            big = _is_max_or_off(rect, base)
+            if not (iconic or moved or big):
+                continue
+            fixed += 1
+            try:
+                if iconic:
+                    ctypes.windll.user32.ShowWindow(hwnd, SW_RESTORE)
+                if moved or big:
+                    l, t, r, b = base
+                    ctypes.windll.user32.SetWindowPos(
+                        hwnd, HWND_TOPMOST, l, t, max(1, r - l), max(1, b - t),
+                        SWP_NOACTIVATE)
+                else:
+                    set_topmost(hwnd, True)
+                rlog(f'窗口位置被抢，已摆回原位（第 {fixed} 次）'
+                     f' 当前={rect} 原位={base}')
+            except Exception as e:
+                rlog(f'窗口位置纠正失败：{e}')
+            time.sleep(0.4)
+
+    t = threading.Thread(target=loop, daemon=True)
+    t.start()
+    return t
+
+
 def set_always_on_top(title, on):
     hwnd = find_own_window(title) or find_any_instance_window()
     if not hwnd:
@@ -832,6 +928,7 @@ def main():
 
         rlog(f'原生窗已创建 {w}x{h} @ ({x},{y})，开始 webview.start()')
         start_minimize_guard(console)
+        start_window_guard(console)
         webview.start(debug=args.debug)
         rlog('webview.start() 返回，窗口已关闭')
     except Exception as e:

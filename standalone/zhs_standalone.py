@@ -359,6 +359,36 @@ def proc_name(hwnd):
         return ''
 
 
+def _safe_target(hwnd):
+    """
+    这个句柄能不能动？
+
+    **这是"小窗乱飞"的根因防线。** UIA 给的 NativeWindowHandle 是缓存值，
+    浏览器开开关关标签页之后它可能已经失效，而 Windows 会把同一个句柄号
+    复用给新窗口 —— 于是我们以为在最大化浏览器，实际动的是自己的控制台
+    小窗。两台笔记本都这样，说明跟机器无关，是句柄失效/复用。
+
+    只允许操作真正的浏览器进程窗口：
+      · 进程名必须在 BROWSER_PROCS 里
+      · 读不到进程名（窗口已销毁）一律拒
+    """
+    try:
+        hwnd = int(hwnd)
+    except Exception:
+        return False
+    if hwnd <= 0:
+        return False
+    try:
+        if not ctypes.windll.user32.IsWindow(hwnd):
+            return False
+    except Exception:
+        return False
+    proc = proc_name(hwnd)
+    if proc not in BROWSER_PROCS:
+        return False
+    return True
+
+
 class ScreenReader:
     def __init__(self, browser_keyword='edge'):
         self.keyword = browser_keyword.lower()
@@ -590,6 +620,8 @@ class ScreenReader:
             hwnd = int(self.win.NativeWindowHandle)
         except Exception:
             return False
+        if not _safe_target(hwnd):
+            return False
         try:
             # SW_MAXIMIZE = 3
             ctypes.windll.user32.ShowWindow(hwnd, 3)
@@ -623,6 +655,8 @@ class ScreenReader:
         try:
             hwnd = int(self.win.NativeWindowHandle)
         except Exception:
+            return False
+        if not _safe_target(hwnd):
             return False
 
         def is_fg():

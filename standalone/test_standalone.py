@@ -822,6 +822,32 @@ import re as _re
 _CODE_RE = _re.compile(r'^ZHS-[A-Z0-9]{4}-[A-Z0-9]{4}$')
 eq('作者码格式能过前端校验', bool(_CODE_RE.match('ZHS-ABCD-2345')), True)
 
+print('\n[34] 绝不操作非浏览器窗口（小窗乱飞的根因防线）')
+# UIA 的 NativeWindowHandle 是缓存值，浏览器开关标签页后会失效，
+# Windows 可能把同一句柄号复用给我们的 pythonw 窗口 ——
+# 那样"最大化浏览器"就变成最大化自己的小窗。_safe_target 必须挡住。
+eq('句柄 0 拒绝', Z._safe_target(0), False)
+eq('负数句柄拒绝', Z._safe_target(-1), False)
+eq('不存在的句柄拒绝', Z._safe_target(999999), False)
+eq('pythonw.exe 不在浏览器白名单', 'pythonw.exe' in Z.BROWSER_PROCS, False)
+eq('msedge.exe 在白名单', 'msedge.exe' in Z.BROWSER_PROCS, True)
+
+
+class _FakeWin:
+    def __init__(self, handle):
+        self.NativeWindowHandle = handle
+
+
+_sr = Z.ScreenReader()
+_sr.win = _FakeWin(0)
+eq('maximize 拒绝非法句柄', _sr.maximize(), False)
+_sr.win = _FakeWin(999999)
+eq('maximize 拒绝失效句柄', _sr.maximize(), False)
+eq('bring_to_front 拒绝失效句柄', _sr.bring_to_front(tries=1), False)
+_sr.win = None
+eq('win 为 None 时 maximize 不炸', _sr.maximize(), False)
+eq('win 为 None 时 bring_to_front 不炸', _sr.bring_to_front(tries=1), False)
+
 print('\n' + '=' * 52)
 print(f'通过 {PASS} / 失败 {FAIL} / 共 {PASS + FAIL}')
 print('=' * 52)
