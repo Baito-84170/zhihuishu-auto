@@ -3,7 +3,7 @@
   "dry_run": false,
   "_dry_run": "true=只识别不点击；false=真的点",
   "mode": "exam",
-  "_mode": "exam=常规考试（答完一屏翻下一屏）；mastery=知识点掌握度（方框→小测→提交→退回→下一个）",
+  "_mode": "exam=常规考试；mastery=知识点掌握度；chapters=章节作业全自动",
   "interval_ms": 800,
   "_interval_ms": "每次点击之间的间隔毫秒。别低于 400。",
   "browser_keyword": "edge",
@@ -62,5 +62,17 @@
     "_dump_result": "提交后把结果页整页文字存到 result_page.txt（先存 5 次，别越攒越大）",
     "dump_limit": 5
   },
-  "smooth_move": true
+  "smooth_move": true,
+  "chapters": {
+    "_说明": "只在 mode=chapters 时生效。逐章打开→作答→保存→提交→处理成绩弹窗→回列表找下一个未提交",
+    "max_chapters": 100,
+    "max_pages": 300,
+    "page_timeout": 12,
+    "poll_interval": 0.08,
+    "interval_ms": 0,
+    "list_scroll_limit": 60,
+    "fast_click": true,
+    "chapter_open_timeout": 30,
+    "chapter_open_delay": 1.2
+  }
 }

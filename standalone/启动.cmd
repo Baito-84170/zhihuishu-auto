@@ -13,12 +13,12 @@ rem Strip the mark-of-the-web inherited from the downloaded zip. A blocked
 rem pythonw.exe is stopped by SmartScreen before it ever runs, which looks
 rem exactly like "nothing happens". Idempotent and quiet.
 powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command ^
- "Get-ChildItem -LiteralPath '%~dp0' -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue" 2>nul
+ "Get-ChildItem -LiteralPath '.' -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue" 2>nul
 
 rem Do NOT `del *.log` here. That used to wipe the run log on every launch,
 rem leaving only the last few lines - exactly when we needed the history.
 rem Log rotation is the app's job (see rlog in zhs_desktop.py).
-start "" "%~dp0runtime\pythonw.exe" "%~dp0zhs_desktop.py"
+start "" /normal "%~dp0runtime\pythonw.exe" "%~dp0zhs_desktop.py"
 
 rem Give the app a couple of seconds, then check it is still alive. If it died,
 rem the app itself already popped a message box with the reason - this only adds

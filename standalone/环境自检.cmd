@@ -11,12 +11,13 @@ if not exist "runtime\python.exe" goto :broken
 
 rem Strip the mark-of-the-web from the downloaded zip.
 powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command ^
- "Get-ChildItem -LiteralPath '%~dp0' -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue" 2>nul
+ "Get-ChildItem -LiteralPath '.' -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue" 2>nul
 
 "%~dp0runtime\python.exe" "%~dp0selfcheck.py"
+set RC=%errorlevel%
 echo.
 pause
-exit /b 0
+exit /b %RC%
 
 :broken
 echo.

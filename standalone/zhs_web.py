@@ -23,6 +23,7 @@ import sys
 import threading
 import traceback
 import webbrowser
+from functools import wraps
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -34,6 +35,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 HTML_PATH = os.path.join(core.resource_dir(), 'webui.html')
 
 MAX_LINES = 2000          # 内存里最多留多少行日志
+
+
+def serialized_control(fn):
+    """让检查空闲、读取配置、启动任务成为一个完整操作。"""
+    @wraps(fn)
+    def wrapped(self, *args, **kwargs):
+        with self._control_lock:
+            return fn(self, *args, **kwargs)
+    return wrapped
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -61,11 +71,14 @@ class Console:
     """一份运行状态 + 一个后台线程。HTTP 线程只读写内存，不碰 UIA。"""
 
     def __init__(self, cfg_path):
-        self.cfg_path = cfg_path
-        self.cfg = core.load_config(cfg_path)
+        self.cfg_path = core.resolve_side_file(cfg_path)
+        self.cfg = core.load_config(self.cfg_path)
         self.stop_event = threading.Event()
+        self.quit_event = threading.Event()
         self.worker = None
         self._lock = threading.Lock()
+        self._control_lock = threading.RLock()
+        self.topmost = True
         self._lines = []          # [(seq, text, tag)]
         self.seq = 0
         self.status = '就绪'
@@ -107,7 +120,7 @@ class Console:
             p = core.resolve_side_file(self.cfg.get('bank_path'), 'bank.json')
             with open(p, encoding='utf-8') as f:
                 data = json.load(f)
-            return len(data) if isinstance(data, list) else 0
+            return len(data) if isinstance(data, dict) else 0
         except Exception:
             return 0
 
@@ -132,7 +145,7 @@ class Console:
             'ai': bool(self.cfg.get('ai', {}).get('enabled')),
             'bank': self._bank_count(),
             'verify': bool(self.cfg.get('verify_before_click', True)),
-            'submit': bool(self.cfg.get('auto_submit')),
+            'submit': self.cfg.get('mode') == 'chapters' or bool(self.cfg.get('auto_submit')),
             'mode': (self.cfg.get('mode') or 'exam'),
             'mastery': {
                 'auto_submit': bool((self.cfg.get('mastery') or {}).get('auto_submit', True)),
@@ -183,7 +196,15 @@ class Console:
             self._lines.clear()
 
     # ── 首次启动向导：把选择写回 config.json ────────────────────
+    @serialized_control
     def save_ai_setup(self, payload):
+        if self.busy:
+            return False, '任务运行中，请先终止再修改 AI 设置'
+        if not isinstance(payload, dict) or any(
+                not isinstance(payload[k], str) for k in
+                ('mode', 'api_key', 'base_url', 'model', 'relay_url', 'relay_code')
+                if k in payload):
+            return False, 'AI 设置字段必须是字符串'
         mode = (payload.get('mode') or '').strip()
         if mode not in ('self', 'author', 'reset'):
             return False, 'mode 只能是 self / author / reset'
@@ -204,12 +225,12 @@ class Console:
             ai['relay_code'] = ''
             ai['enabled'] = False
             try:
-                with open(self.cfg_path, 'w', encoding='utf-8') as f:
-                    json.dump(raw, f, ensure_ascii=False, indent=2)
+                core.save_config(self.cfg_path, raw)
             except Exception as e:
                 return False, f'写不了 config.json: {e}'
             self.cfg = core.load_config(self.cfg_path)
             self.quota = None
+            core.QUOTA_LIVE.update(left=None, total=None, master=False)
             self.log('↺ AI 设置已清除，等下会重新弹出向导')
             return True, 'reset'
 
@@ -239,13 +260,15 @@ class Console:
             ai['api_key'] = ''          # 作者模式客户端不留任何 key
 
         try:
-            with open(self.cfg_path, 'w', encoding='utf-8') as f:
-                json.dump(raw, f, ensure_ascii=False, indent=2)
+            core.save_config(self.cfg_path, raw)
         except Exception as e:
             return False, f'写不了 config.json: {e}'
 
         self.cfg = core.load_config(self.cfg_path)
-        self.refresh_quota()
+        self.quota = None
+        core.QUOTA_LIVE.update(left=None, total=None, master=False)
+        if mode == 'author':
+            threading.Thread(target=self.refresh_quota, daemon=True).start()
         if mode == 'self':
             self.log('✅ AI 来源已设置：你自己的 key')
         else:
@@ -257,19 +280,32 @@ class Console:
 
     def refresh_quota(self):
         """查一次剩余额度，界面用它显示"还能问几次"。只读，不扣次数。"""
+        cfg = self.cfg
         try:
-            self.quota = core.fetch_quota(self.cfg)
+            quota = core.fetch_quota(cfg)
         except Exception:
-            self.quota = None
-        return self.quota
+            quota = None
+        with self._control_lock:
+            # 慢请求返回时，用户可能已经换了码；旧余额不能覆盖新设置。
+            if self.cfg is cfg:
+                self.quota = quota
+                core.QUOTA_LIVE.update(left=(quota or {}).get('left'),
+                                       total=(quota or {}).get('total'),
+                                       master=bool((quota or {}).get('master')))
+        return quota
 
     # ── 模式切换：exam / mastery，写回 config.json ────────────────
+    @serialized_control
     def save_mode(self, payload):
+        if self.busy:
+            return False, '任务运行中，请先终止再修改模式'
+        if not isinstance(payload, dict) or not isinstance(payload.get('mode'), str):
+            return False, 'mode 必须是字符串'
         mode = (payload.get('mode') or '').strip().lower()
         if mode in ('kp', '掌握度'):
             mode = 'mastery'
-        if mode not in ('exam', 'mastery'):
-            return False, 'mode 只能是 exam 或 mastery'
+        if mode not in ('exam', 'mastery', 'chapters'):
+            return False, 'mode 只能是 exam / mastery / chapters'
 
         try:
             with open(self.cfg_path, encoding='utf-8') as f:
@@ -280,6 +316,17 @@ class Console:
             return False, f'读不了 config.json: {e}'
 
         raw['mode'] = mode
+
+        for key in ('auto_submit', 'skip_done'):
+            if key in payload and not isinstance(payload[key], bool):
+                return False, f'{key} 必须是布尔值'
+        for key, low, high in (('limit', 0, None), ('target_pct', 50, 100),
+                               ('samples', 1, 5)):
+            if key in payload:
+                value = payload[key]
+                if (type(value) is not int or value < low or
+                        (high is not None and value > high)):
+                    return False, f'{key} 超出范围或不是整数'
 
         # 顺带把掌握度那几个开关一起存下来
         m = raw.setdefault('mastery', {})
@@ -303,17 +350,20 @@ class Console:
                 pass
 
         try:
-            with open(self.cfg_path, 'w', encoding='utf-8') as f:
-                json.dump(raw, f, ensure_ascii=False, indent=2)
+            core.save_config(self.cfg_path, raw)
         except Exception as e:
             return False, f'写不了 config.json: {e}'
 
         self.cfg = core.load_config(self.cfg_path)
-        self.log(f'✅ 模式已切换：{"知识点掌握度" if mode == "mastery" else "常规考试"}')
+        names = {'exam': '常规考试', 'mastery': '知识点掌握度', 'chapters': '章节作业全自动'}
+        self.log('✅ 模式已切换：' + names[mode])
         return True, mode
 
     # ── 动作 ────────────────────────────────────────────────────
+    @serialized_control
     def act(self, action):
+        if not isinstance(action, str):
+            return False, 'action 必须是字符串'
         if action == 'clear':
             self.clear()
             return True, 'cleared'
@@ -360,22 +410,41 @@ class Console:
             pass
 
         ok = True
+        restore_top = None
         try:
+            if (getattr(fn, '__name__', '') == '_job_run' and self.cfg.get('mode') == 'chapters'
+                    and self.topmost and Handler.top_setter is not None):
+                try:
+                    restore_top = Handler.top_setter
+                    restore_top(False)
+                    self.log('运行期间暂时取消助手置顶，避免遮挡题目；结束后恢复')
+                except Exception:
+                    restore_top = None
             self._refresh_window()
             # 急停改由我们自己判：光标在左上角**停留** 0.6 秒才算。
-            # pyautogui 自带 FAILSAFE 已被关掉（换分辨率的机器上会误触发）。
+            # pyautogui 自带 FAILSAFE 已被关掉（换分辨率/高 DPI 的机器上
+            # SetCursorPos 被夹到 (0,0) 会误触发）。
             core.start_corner_guard(self.stop_event, self.log)
-            fn()
+            result = fn()
+            if isinstance(result, dict) and result.get('error'):
+                ok = False
+                self.hint = result['error']
         except Exception as e:
             ok = False
             name = type(e).__name__
-            if 'PyAutoGUI' in name or 'FailSafe' in str(e):
-                self.log('⏹ 触发了 pyautogui 的 FAILSAFE（鼠标在屏幕左上角），已停止')
+            if isinstance(e, core.pyautogui.FailSafeException):
+                self.log('⏹ 触发鼠标紧急停止保护（主屏幕四个角之一），已停止')
+                self.log(f'  原始错误: {name}: {e}')
             else:
                 self.log(f'✗ 出错: {name}: {e}')
                 for ln in traceback.format_exc().splitlines()[-6:]:
                     self.log('  ' + ln[:118])
         finally:
+            if restore_top is not None and self.topmost:
+                try:
+                    restore_top(True)
+                except Exception:
+                    pass
             if com_inited:
                 try:
                     import comtypes
@@ -399,7 +468,7 @@ class Console:
     def _refresh_window(self):
         try:
             rd = core.ScreenReader(self.cfg['browser_keyword'])
-            if rd.connect():
+            if rd.connect_window():
                 self.win = (rd.win.Name or '').replace('\u200b', '')[:110]
             else:
                 self.win = ''
@@ -408,6 +477,10 @@ class Console:
 
     # ── 三个任务 ────────────────────────────────────────────────
     def _job_scan(self):
+        if self.cfg.get('mode') == 'chapters':
+            from zhs_chapters import run_chapters
+            cfg = dict(self.cfg, dry_run=True)
+            return run_chapters(cfg, should_stop=self.stop_event.is_set, log=self.log)
         self.log('── 扫描当前页面 ──')
         n = core.probe_mode(self.cfg, log=self.log)
         self.log(f'── 扫描结束：{n} 道题 ──')
@@ -417,8 +490,11 @@ class Console:
     def _job_dry(self):
         cfg = dict(self.cfg)
         cfg['dry_run'] = True
+        if cfg.get('mode') == 'chapters':
+            from zhs_chapters import run_chapters
+            return run_chapters(cfg, should_stop=self.stop_event.is_set, log=self.log)
         if (cfg.get('mode') or 'exam') == 'mastery':
-            self.log('── 干跑：只列要跑的知识点方框，不动鼠标 ──')
+            self.log('── 干跑：会滚动和悬浮读取掌握度，不答题、不提交 ──')
             core.run_mastery_loop(cfg, should_stop=self.stop_event.is_set, log=self.log)
             return
         self.log('── 干跑：只识别+算答案，不动鼠标（只看当前一屏）──')
@@ -427,6 +503,10 @@ class Console:
     def _job_run(self):
         cfg = dict(self.cfg)
         cfg['dry_run'] = False
+        if cfg.get('mode') == 'chapters':
+            from zhs_chapters import run_chapters
+            self.log('── 章节作业全自动：答题 → 保存 → 提交 → 下一章 ──')
+            return run_chapters(cfg, should_stop=self.stop_event.is_set, log=self.log)
         if (cfg.get('mode') or 'exam') == 'mastery':
             self.log('── 实点开始：知识点掌握度模式 ──')
             core.run_mastery_loop(cfg, should_stop=self.stop_event.is_set, log=self.log)
@@ -452,6 +532,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
+        if code >= 400:
+            # 拒绝请求时正文可能尚未消费，不能留给下一个 HTTP 请求解析。
+            self.close_connection = True
+            self.send_header('Connection', 'close')
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -510,12 +594,17 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(n) or b'{}')
         except Exception:
             return self._send(400, 'bad json', 'text/plain; charset=utf-8')
+        if not isinstance(payload, dict):
+            return self._json({'ok': False, 'msg': '请求正文必须是 JSON 对象'}, 400)
 
         if u.path == '/api/top':
+            if not isinstance(payload.get('on'), bool):
+                return self._json({'ok': False, 'msg': 'on 必须是布尔值'}, 400)
             if Handler.top_setter is None:
                 return self._json({'ok': False, 'msg': '当前不是桌面版'}, 409)
             try:
                 Handler.top_setter(bool(payload.get('on')))
+                self.console.topmost = bool(payload['on'])
                 return self._json({'ok': True})
             except Exception as e:
                 return self._json({'ok': False, 'msg': f'{type(e).__name__}: {e}'}, 500)
@@ -557,7 +646,7 @@ def serve(start_port, host='127.0.0.1', tries=20):
     for port in range(start_port, start_port + tries):
         try:
             httpd = QuietServer((host, port), Handler)
-            return httpd, port
+            return httpd, httpd.server_port
         except OSError as e:
             last = e
             continue

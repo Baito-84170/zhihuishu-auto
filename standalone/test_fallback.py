@@ -109,11 +109,19 @@ class FakeBrowser:
 
 class StubConsole:
     class _Ev:
-        @staticmethod
-        def is_set():
-            return True          # 第一轮就让循环退出
+        def __init__(self):
+            self._set = True
+
+        def is_set(self):
+            return self._set
+
+        def wait(self, timeout=None):
+            return self._set
+
+        def set(self):
+            self._set = True
     quit_event = _Ev()
-    stop_event = None
+    stop_event = _Ev()
 
 
 class Httpd2:
@@ -176,7 +184,7 @@ argv = app_cap['argv']
 ok(any(a.startswith('--app=http://127.0.0.1:8899/?shell=pywebview') for a in argv),
    '--app 指向带 shell=pywebview 的地址')
 ok('--window-size=790,630' in argv, '--window-size 正确')
-ok('--window-position=1090,60' in argv, '--window-position 用传进来的坐标')
+ok('--window-position=40,60' in argv, '--window-position 固定在左上角(40,60)，避开右侧越界')
 ok(os.path.basename(argv[0]).lower() in ('msedge.exe', 'chrome.exe'),
    f'用的是 Edge/Chrome：{os.path.basename(argv[0])}')
 

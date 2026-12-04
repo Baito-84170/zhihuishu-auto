@@ -40,3 +40,7 @@ relay/*.db
 Thumbs.db
 desktop.ini
 @AutomationLog.txt
+
+# 本地临时备份
+.ours-v107/
+.browser-profile/

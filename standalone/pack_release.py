@@ -23,11 +23,15 @@ DIST = os.path.join(HERE, 'dist')
 ZIP_NAME = '智慧树助手-免安装版'
 
 APP_FILES = ('zhs_desktop.py', 'zhs_web.py', 'zhs_standalone.py', 'webui.html',
-             'selfcheck.py', 'VERSION')
+             'selfcheck.py', 'VERSION',
+             # v1.1.0 起：章节作业全自动 + 成绩页按钮视觉识别
+             'zhs_chapters.py', 'zhs_popup_vision.py')
 CMD_FILES = ('启动.cmd', '排错启动.cmd', '环境自检.cmd')
+# assets 里是识别成绩弹窗按钮用的模板图，缺了视觉识别就废了，必须一起发
+ASSET_DIR = 'assets'
 JUNK = ('ai_log.jsonl', 'mastery_state.json', 'result_page.txt',
         'config.json.bak', '@AutomationLog.txt', '启动失败.log', 'selfcheck.log',
-        'last_error.log', '运行日志.log')
+        'last_error.log', '运行日志.log', '.browser-profile')
 
 README = """智慧树助手 · 免安装版
 ====================================
@@ -72,13 +76,16 @@ README = """智慧树助手 · 免安装版
     跑起来别去点别的窗口。要停：
       · 界面上的「终止」按钮
       · Esc 键
-      · 把鼠标甩到屏幕左上角（pyautogui 的保险）
+      · 把鼠标停在屏幕左上角 0.6 秒（按住不放才算，路过不算）
 
-两种模式
+三种模式
     常规考试      一场考试/作业，逐屏答题、翻页，最后一题自动提交
     知识点掌握度  掌握度页面上的一堆方框，每个是一份独立小测。
                   程序滚到每个方框跟前、悬浮读百分比，不是 100% 就地重做，
                   一趟跑完。
+    章节作业全自动 逐章打开 → 作答 → 保存 → 提交 → 处理成绩弹窗 → 返回列表
+                  → 滚列表找下一个「未提交」章节，一直做下去。
+                  运行期间会自动取消助手置顶，避免挡住题目。
 
 必须知道的限制
     · 只支持 Windows
@@ -86,6 +93,7 @@ README = """智慧树助手 · 免安装版
     · 题目页必须是当前激活的那个标签页
     · 只做客观题（单选/多选/判断），不支持作文和简答题
     · 页面冒出验证码时会停手，交给人点
+    · 章节模式依赖 assets/ 里的两张按钮模板图，别删
 
 文件
     config.json    你的设置（API key / 额度码在这里）
@@ -130,6 +138,21 @@ def main():
         with open(os.path.join(OUT, f), 'w', encoding='ascii', newline='\r\n') as fh:
             fh.write(body)
         print(f'  {f:<20} {len(body):>8} 字符')
+
+    print('=== 更新识别模板 ===')
+    src_assets = os.path.join(HERE, ASSET_DIR)
+    if os.path.isdir(src_assets):
+        dst_assets = os.path.join(OUT, ASSET_DIR)
+        os.makedirs(dst_assets, exist_ok=True)
+        n = 0
+        for name in sorted(os.listdir(src_assets)):
+            sp = os.path.join(src_assets, name)
+            if os.path.isfile(sp):
+                shutil.copy2(sp, os.path.join(dst_assets, name))
+                n += 1
+        print(f'  {ASSET_DIR}/ {n} 个文件')
+    else:
+        print(f'  ⚠ 没有 {ASSET_DIR}/ —— 成绩页视觉识别会失效')
 
     print('=== 重置为出厂配置（不带任何 key）===')
     shutil.copy2(os.path.join(HERE, 'config.template.json'),

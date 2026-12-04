@@ -23,6 +23,7 @@
 """
 
 import argparse
+from collections import deque
 import ctypes
 import difflib
 import json
@@ -31,6 +32,8 @@ import random
 import re
 import signal
 import sys
+import tempfile
+import threading
 import time
 import urllib.request
 import urllib.error
@@ -56,7 +59,7 @@ try:
     # 它的判定只有一条：光标正好落在 (0,0) 就抛 FailSafeException。
     # 在换过分辨率 / 多屏 / 高 DPI 的机器上，我们自己 SetCursorPos 到某个
     # 越界坐标时会被系统夹到 (0,0)，于是下一句 pyautogui 调用直接炸 ——
-    # 用户根本没碰鼠标，却"触发紧急停止"。实测在第二台机器上必现。
+    # 用户根本没碰鼠标，却"触发紧急停止"。第二台机器上必现。
     # 现在改成自己判：光标在左上角**连续停留**才算，见 corner_guard()。
     pyautogui.FAILSAFE = False
     pyautogui.PAUSE = 0.05
@@ -104,6 +107,17 @@ DEFAULT_CONFIG = {
     },
     "click_offset_x": 0,
     "smooth_move": True,
+    "chapters": {
+        "max_chapters": 100,
+        "max_pages": 300,
+        "page_timeout": 12,
+        "chapter_open_timeout": 30,
+        "chapter_open_delay": 1.2,
+        "poll_interval": 0.08,
+        "interval_ms": 0,
+        "fast_click": True,
+        "list_scroll_limit": 60,
+    },
     # ── 知识点掌握度模式专用 ──
     # 一个知识点就是一次独立的小测（实测 5 题），进去答完必须提交、
     # 退出、再点下一个方框。这些参数只在这个模式下生效。
@@ -185,12 +199,35 @@ def load_config(path):
     if path and os.path.exists(path):
         with open(path, 'r', encoding='utf-8') as f:
             user = json.load(f)
+        if not isinstance(user, dict):
+            raise ValueError('config.json 的顶层必须是对象')
         for k, v in user.items():
-            if k == 'ai' and isinstance(v, dict):
-                cfg['ai'].update(v)
+            if k in ('ai', 'mastery', 'chapters'):
+                if not isinstance(v, dict):
+                    raise ValueError(f'config.json 的 {k} 必须是对象')
+                cfg[k].update(v)
             else:
                 cfg[k] = v
     return cfg
+
+
+def save_config(path, data):
+    """同目录写临时文件后替换，写入失败时保留原配置。"""
+    path = os.path.abspath(path)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
+                                         dir=os.path.dirname(path),
+                                         prefix='.config-', suffix='.tmp',
+                                         delete=False) as f:
+            temp_path = f.name
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, path)
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
 
 
 def needs_ai_setup(cfg):
@@ -249,6 +286,8 @@ def fetch_quota(cfg, timeout=6):
 
     只读，不扣次数。界面用它在启动时和每轮之后刷新余量。
     """
+    if (cfg.get('ai') or {}).get('mode') != 'author':
+        return None
     url = quota_url(cfg)
     _u, cred, _m = ai_endpoint(cfg)
     if not url or not cred:
@@ -257,14 +296,15 @@ def fetch_quota(cfg, timeout=6):
                                  method='GET')
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode('utf-8'))
+            data = json.loads(r.read().decode('utf-8'))
+            return data if isinstance(data, dict) else None
     except Exception:
         return None
 
 
 # 最近一次中转返回的剩余次数（响应头 X-Quota-Left）。
 # 界面拿它实时显示，不用额外再发一次查询请求。
-QUOTA_LIVE = {'left': None, 'total': None}
+QUOTA_LIVE = {'left': None, 'total': None, 'master': False}
 
 
 def quota_live():
@@ -305,7 +345,7 @@ def preflight_quota(cfg, log=print):
         log(f'⚠ 额度只剩 {left} 次，大概还能做 {left // per_point} 个知识点')
     else:
         log(f'💰 额度剩余 {left} / {q.get("total")} 次'
-            f'（约 {left // per_point if per_point else "?"} 个知识点）')
+            f'（约 {left // per_point if left is not None else "?"} 个知识点）')
     return True
 
 
@@ -383,8 +423,7 @@ def _safe_target(hwnd):
             return False
     except Exception:
         return False
-    proc = proc_name(hwnd)
-    if proc not in BROWSER_PROCS:
+    if proc_name(hwnd) not in BROWSER_PROCS:
         return False
     return True
 
@@ -394,6 +433,44 @@ class ScreenReader:
         self.keyword = browser_keyword.lower()
         self.win = None
         self.doc = None
+        self._named_ui = None
+        self._named_conditions = {}
+        self.preferred_title = ''
+
+    def find_named_controls(self, names):
+        """由 UIA 提供程序查名称，避免 Python 逐节点跨进程读取整棵树。"""
+        if not self.win:
+            return []
+        try:
+            if self._named_ui is None:
+                import comtypes.client
+                interfaces = comtypes.client.GetModule('UIAutomationCore.dll')
+                self._named_ui = comtypes.client.CreateObject(
+                    '{ff48dba4-60ef-4201-aa87-54103eef594e}', interface=interfaces.IUIAutomation)
+            key = tuple(names)
+            condition = self._named_conditions.get(key)
+            if condition is None:
+                for name in key:
+                    term = self._named_ui.CreatePropertyCondition(30005, name)
+                    condition = term if condition is None else self._named_ui.CreateOrCondition(condition, term)
+                self._named_conditions[key] = condition
+            elements = self.win.Element.FindAll(4, condition)  # TreeScope_Descendants
+            items = []
+            for index in range(min(elements.Length, 16)):
+                element = elements.GetElement(index)
+                if element.CurrentIsOffscreen or not element.CurrentIsEnabled:
+                    continue
+                rect = element.CurrentBoundingRectangle
+                if rect.right <= rect.left or rect.bottom <= rect.top:
+                    continue
+                items.append({'text': element.CurrentName, 'cls': 'NamedControl', 'enabled': True,
+                              'x': rect.left, 'y': rect.top, 'w': rect.right - rect.left,
+                              'h': rect.bottom - rect.top, 'cx': (rect.left + rect.right) // 2,
+                              'cy': (rect.top + rect.bottom) // 2})
+            return items
+        except Exception:
+            # 无此接口的 UIA 提供程序仍使用原扫描路径。
+            return []
 
     def _find_window(self):
         cands = []
@@ -402,7 +479,7 @@ class ScreenReader:
                 if 'Chrome_WidgetWin' not in (w.ClassName or ''):
                     continue
                 nm = (w.Name or '').replace('\u200b', '')
-                if 'devtools' in nm.lower():
+                if 'devtools' in nm.lower() or nm.startswith('智慧树答题'):
                     continue
                 cands.append((w, nm, proc_name(int(w.NativeWindowHandle))))
             except Exception:
@@ -430,9 +507,9 @@ class ScreenReader:
         所以先看有没有考试特征，再比文本量。
         """
         docs = []
-        stack = [(self.win, 0)]
+        stack = deque([(self.win, 0)])
         while stack:
-            node, d = stack.pop(0)
+            node, d = stack.popleft()
             if d > max_depth:
                 continue
             try:
@@ -447,6 +524,11 @@ class ScreenReader:
 
         best, best_score = None, -1
         for doc in docs:
+            try:
+                if doc.IsOffscreen:
+                    continue
+            except Exception:
+                pass
             items = self._dump(doc, max_nodes=300)
             n = sum(1 for i in items if len(i['text']) >= 2)
             if n == 0:
@@ -455,17 +537,23 @@ class ScreenReader:
             # 知识点掌握度页（方框列表）没有"提交作业/下一题"这些字样，
             # 只按考试特征挑会挑到别的标签页上去。给它同等的权重。
             mastery_hits = sum(1 for i in items if MASTERY_HINT_RE.search(i['text']))
+            assignment_hits = sum(1 for i in items if i['text'].strip() in ('未提交', '开始答题', '继续答题'))
             # 有考试/掌握度特征的权重远高于纯文本量
-            score = (exam_hits + mastery_hits) * 1000 + n
+            score = (exam_hits + mastery_hits + assignment_hits) * 1000 + n
+            if self.preferred_title:
+                wanted = re.sub(r'[\s\u200b\ufeff]+', '', self.preferred_title)
+                if any(wanted in re.sub(r'[\s\u200b\ufeff]+', '', it['text']) for it in items):
+                    # 作业列表也有相同章节名；正在打开的题目文档应优先于旧列表。
+                    score += 1000000 if assignment_hits else 2000000
             if score > best_score:
                 best, best_score = doc, score
         return best
 
     def _dump(self, ctrl, max_nodes=8000, max_depth=80):
         out = []
-        stack = [(ctrl, 0)]
+        stack = deque([(ctrl, 0)])
         while stack and len(out) < max_nodes:
-            node, depth = stack.pop(0)
+            node, depth = stack.popleft()
             if depth > max_depth:
                 continue
             try:
@@ -494,6 +582,17 @@ class ScreenReader:
                 continue
         return out
 
+    def connect_window(self):
+        """只绑定浏览器，弹窗快捷识别不需要先扫描题目文档。"""
+        self.win = self._find_window()
+        self.doc = None
+        return bool(self.win)
+
+    def invalidate_document(self, preferred_title=''):
+        """导航后丢弃仍有内容的旧 Document，下一次读取重新选择目标页。"""
+        self.doc = None
+        self.preferred_title = preferred_title
+
     def connect(self):
         self.win = self._find_window()
         if not self.win:
@@ -503,10 +602,19 @@ class ScreenReader:
 
     def read(self):
         if not self.doc:
-            if not self.connect():
+            if self.win:
+                self.doc = self._find_content_doc()
+            elif not self.connect():
+                return []
+            if self.doc is None:
                 return []
         try:
-            return self._dump(self.doc)
+            items = self._dump(self.doc)
+            if not items:
+                self.doc = None
+                if self.connect():
+                    return self._dump(self.doc)
+            return items
         except Exception:
             self.doc = None
             return []
@@ -1306,13 +1414,14 @@ class Solver:
 
     def solve(self, q):
         k = q['key']
+        cache_key = (k, q['type'], tuple((o['letter'], norm(o['label'])) for o in q['options']))
         # 1. 缓存
-        if k in self.cache:
-            return self.cache[k], 'cache'
+        if cache_key in self.cache:
+            return self.cache[cache_key], 'cache'
         # 2. 题库
         if k in self.bank:
             self.stats['bank'] += 1
-            self.cache[k] = self.bank[k]
+            self.cache[cache_key] = self.bank[k]
             return self.bank[k], '题库'
         # 3. 模糊
         if len(k) >= 24:
@@ -1320,14 +1429,14 @@ class Solver:
             for bk, bv in self.bank.items():
                 if bk.startswith(head):
                     self.stats['bank'] += 1
-                    self.cache[k] = bv
+                    self.cache[cache_key] = bv
                     return bv, '题库(模糊)'
         # 4. AI（配好了才调 —— 首次启动向导没走完时这里直接跳过）
         if self.cfg['ai'].get('enabled') and not needs_ai_setup(self.cfg):
             a, votes = self._ask_ai_voted(q)
             if a:
                 self.stats['ai'] += 1
-                self.cache[k] = a
+                self.cache[cache_key] = a
                 self._log(q, a, votes)
 
                 # 采样分歧：这题本身就可能有两种说法，值得人工看一眼
@@ -1658,14 +1767,23 @@ def locate_options_now(reader, q, threshold=0.72):
     return {o['letter']: (o['cx'], o['cy']) for o in best['options']}
 
 
+def ease_out_quad(progress):
+    """平滑减速曲线；不依赖便携包中可选的 pytweening。"""
+    return progress * (2 - progress)
+
+
 class Clicker:
     def __init__(self, cfg):
         self.cfg = cfg
     def click(self, x, y):
+        if self.cfg.get('fast_click'):
+            pyautogui.moveTo(x, y, _pause=False)
+            pyautogui.click(_pause=False)
+            return
         if self.cfg.get('smooth_move', True):
             # 平滑移动，更像人操作
             pyautogui.moveTo(x, y, duration=random.uniform(0.12, 0.28),
-                             tween=pyautogui.easeOutQuad)
+                             tween=ease_out_quad)
         else:
             pyautogui.moveTo(x, y)
         time.sleep(random.uniform(0.05, 0.12))
@@ -1684,7 +1802,7 @@ class Clicker:
         """
         if self.cfg.get('smooth_move', True):
             pyautogui.moveTo(x, y, duration=random.uniform(0.12, 0.26),
-                             tween=pyautogui.easeOutQuad)
+                             tween=ease_out_quad)
         else:
             pyautogui.moveTo(x, y)
         time.sleep(settle)
@@ -1804,33 +1922,21 @@ def run_loop(cfg, once=False, should_stop=None, log=print):
 
         round_no += 1
         items = reader.read()
+        if has_captcha(items):
+            log('⚠ 出现验证码，已停止，请手动处理后重新开始')
+            stopped = True
+            break
         qs = group_questions(items)
         if not qs:
             log(f'第{round_no}轮: 本屏没有识别到题目，结束')
             break
 
-        # 翻页是否真的生效？同一批题又出现 = 点「下一题」没反应。
-        # 这就是"最后一题"的判据 —— 比看按钮颜色靠谱：实测最后一题时
-        # 「下一题」按钮只有文字变灰，UIA 的 IsEnabled 仍然是 True。
+        # 翻页后仍是同一批题时停止；不能把加载失败推断成最后一题。
         sig = tuple(q['key'][:80] for q in qs)
         if sig == last_sig:
             same_rounds += 1
             if same_rounds >= 1:
-                log('⚠ 点「下一题」后题目没变 —— 判定已经到最后一题')
-                if cfg.get('auto_submit') and not cfg['dry_run']:
-                    log('  3 秒后自动提交（按 Esc 或点「停止」可以取消）')
-                    if not sleep_interruptible(3.0, stop):
-                        log('⏹ 提交已取消')
-                        stopped = True
-                        break
-                    if submit_quiz(reader, clicker, log=log, should_stop=stop):
-                        log('  ✅ 已提交')
-                    else:
-                        log('  ✗ 提交没走完，请你手动确认一下')
-                elif cfg['dry_run']:
-                    log('  （干跑模式，不会提交）')
-                else:
-                    log('  （auto_submit 没开，停在这里；要自动提交在 config.json 里写 "auto_submit": true）')
+                log('⚠ 点「下一题」后题目没变，停止，不自动提交')
                 break
         else:
             same_rounds = 0
@@ -1847,7 +1953,12 @@ def run_loop(cfg, once=False, should_stop=None, log=print):
         # 翻页
         next_btn = find_next_button(items)
         if not next_btn:
-            log('没有可用的"下一题/下一页"按钮，结束')
+            if cfg.get('auto_submit') and answered == len(qs):
+                from zhs_chapters import finish_assignment
+                submitted = finish_assignment(reader, clicker, cfg, stop, log)
+                log('✅ 已确认提交成功' if submitted else '✗ 未确认提交成功，停止')
+            else:
+                log('没有可用的"下一题/下一页"按钮，结束')
             break
         log(f'  → 点"下一题" ({next_btn["cx"]},{next_btn["cy"]})')
         if not click_item(reader, clicker, next_btn, log):
@@ -1867,6 +1978,9 @@ def run_loop(cfg, once=False, should_stop=None, log=print):
 def run_mode(cfg, once=False, limit=None, should_stop=None):
     """按 config 里的 mode 分发。"""
     mode = (cfg.get('mode') or 'exam').strip().lower()
+    if mode == 'chapters':
+        from zhs_chapters import run_chapters
+        return run_chapters(cfg, should_stop=should_stop)
     if mode in ('mastery', 'kp', '掌握度'):
         return run_mastery_loop(cfg, should_stop=should_stop, limit=limit)
     return run_loop(cfg, once=once, should_stop=should_stop)
@@ -1944,6 +2058,9 @@ def submit_quiz(reader, clicker, log=print, should_stop=None, confirm_wait=1.5):
     stop = should_stop or (lambda: False)
 
     items = reader.read()
+    if stop() or has_captcha(items):
+        log('  ⏹ 已停止或出现验证码，没有提交')
+        return False
     btn = find_submit_button(items)
     if not btn:
         log('  ✗ 页面上找不到「提交/交卷」按钮，没有提交')
@@ -1959,6 +2076,9 @@ def submit_quiz(reader, clicker, log=print, should_stop=None, confirm_wait=1.5):
 
     # 二次确认弹窗
     items2 = reader.read()
+    if stop() or has_captcha(items2):
+        log('  ⏹ 已停止或出现验证码，不再确认提交')
+        return False
     confirms = [
         it for it in items2
         if CONFIRM_BTN_RE.match(it['text'].strip())
@@ -1972,8 +2092,7 @@ def submit_quiz(reader, clicker, log=print, should_stop=None, confirm_wait=1.5):
     confirms.sort(key=lambda it: it['y'])
     c = confirms[-1]          # 弹窗一般在最上层、更靠下
     log(f'  → 弹窗点「{c["text"].strip()}」 ({c["cx"]},{c["cy"]})')
-    click_item(reader, clicker, c, log)
-    return True
+    return bool(click_item(reader, clicker, c, log))
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -2391,6 +2510,10 @@ def answer_page(reader, clicker, solver, cfg, qs, should_stop=None, log=print):
                 if not live:
                     log('  ⚠ 复核时找不到这道题了（页面变了？），这题跳过不点')
                     continue
+                if any(t['letter'] not in live for t in tg):
+                    log('  ⚠ 复核时部分选项不存在，整题跳过')
+                    continue
+            all_clicked = True
             for t in tg:
                 if stop():
                     stopped = True
@@ -2410,15 +2533,16 @@ def answer_page(reader, clicker, solver, cfg, qs, should_stop=None, log=print):
                 target = {'text': t['label'], 'cx': cx + offset, 'cy': cy}
                 if not click_item(reader, clicker, target, log):
                     log(f'  ⚠ 选项 {t["letter"]}（{t["label"][:14]}）没点上')
+                    all_clicked = False
+                    break
                 if not sleep_interruptible(cfg['interval_ms'] / 1000.0, stop):
                     stopped = True
                     break
             if stopped:
                 break
+            if not all_clicked:
+                continue
         answered += 1
-        if not sleep_interruptible(cfg['interval_ms'] / 1000.0, stop):
-            stopped = True
-            break
 
     return answered, stopped
 
@@ -3142,6 +3266,9 @@ def run_mastery_loop(cfg, should_stop=None, log=print, limit=None):
         # 这时候不该直接报错让人手动处理 —— 先自己试着退回来。
         items = reader.read()
         if looks_like_mastery_exam(items) or looks_like_exam(items):
+            if cfg['dry_run']:
+                log('⚠ 干跑不会退出小测，请先手动回到知识点方框列表再体检')
+                return stats
             log('↩ 当前停在小测页，先试着退回方框列表…')
             if exit_mastery_exam(reader, clicker, cfg, stop, log):
                 log('   ✅ 退回来了，继续')

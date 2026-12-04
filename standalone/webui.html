@@ -194,7 +194,7 @@
   }
   /* ── 模式切换 ── */
   .hidden{display:none}
-  .modebar{align-items:center}
+  .modebar{align-items:center;flex-wrap:wrap;row-gap:8px}
   .modebar .k{color:#8b93a3;font-size:12px}
   .seg{display:flex;background:#1a1d24;border-radius:10px;padding:3px;gap:3px;
        box-shadow:inset 0 1px 2px rgba(0,0,0,.5)}
@@ -230,7 +230,7 @@
     <button data-act="scan">扫描</button>
     <button data-act="dry">干跑</button>
     <button data-act="run" class="primary">开始</button>
-    <button data-act="stop" class="danger" title="随时可停（快捷键 Esc）">终止</button>
+    <button data-act="stop" class="danger" title="点击停止，或切回本窗口按 Esc">终止</button>
     <span class="grow"></span>
     <button data-act="clear" class="ghost">清空日志</button>
   </div>
@@ -239,6 +239,7 @@
     <span class="k">模式</span>
     <div class="seg" id="modeSeg">
       <button data-mode="exam" class="on">常规考试</button>
+      <button data-mode="chapters">章节作业全自动</button>
       <button data-mode="mastery">知识点掌握度</button>
     </div>
     <span class="grow"></span>
@@ -280,7 +281,7 @@
     <span><span class="k">题库</span> <span id="f-bank">—</span></span>
     <span><span class="k">点前复核</span> <span id="f-verify">—</span></span>
     <span><span class="k">自动提交</span> <span id="f-submit">—</span></span>
-    <span><span class="k">停止</span> <kbd>Esc</kbd> 或把鼠标甩到屏幕左上角</span>
+    <span><span class="k">停止</span> 控制台内 <kbd>Esc</kbd> 或把鼠标甩到屏幕左上角</span>
     <span><a href="#" id="reset-ai" style="color:#8b93a3;text-decoration:underline">重新配置 AI</a></span>
   </footer>
 </div>
@@ -428,7 +429,7 @@
   let curMode = 'exam';
 
   function paintMode(mode){
-    curMode = (mode === 'mastery') ? 'mastery' : 'exam';
+    curMode = ['mastery', 'chapters'].includes(mode) ? mode : 'exam';
     for(const b of segEl.querySelectorAll('button[data-mode]')){
       b.classList.toggle('on', b.dataset.mode === curMode);
     }
@@ -438,7 +439,7 @@
     $('mTargetWrap').classList.toggle('hidden', curMode !== 'mastery');
     $('mSamplesWrap').classList.toggle('hidden', curMode !== 'mastery');
     if($('f-mode')) $('f-mode').textContent =
-      curMode === 'mastery' ? '知识点掌握度' : '常规考试';
+      curMode === 'mastery' ? '知识点掌握度' : curMode === 'chapters' ? '章节作业全自动' : '常规考试';
   }
 
   async function pushMode(){
@@ -482,13 +483,15 @@
         });
         const j = await r.json();
         if(!j.ok) alert('重设失败：' + (j.msg || '未知错误'));
+        else {
+          wizardDismissed = false;
+          apply(await bridge.state(cursor));
+        }
       }catch(e){ alert('重设失败：' + e); }
     });
   }
 
-  /* 终止：Esc 随叫随到。
-     掌握度模式一跑就是几十个知识点，鼠标在浏览器上忙着点，
-     切回来找按钮本来就别扭 —— 一个键最省事。 */
+  /* 控制台获得焦点时，Esc 发送一次停止请求。 */
   document.addEventListener('keydown', function(ev){
     if(ev.key === 'Escape'){
       ev.preventDefault();
@@ -513,8 +516,8 @@
       d.textContent = item[1];
       frag.appendChild(d);
     }
-    while(logEl.childElementCount > 2000) logEl.removeChild(logEl.firstChild);
     logEl.appendChild(frag);
+    while(logEl.childElementCount > 2000) logEl.removeChild(logEl.firstChild);
     if(atBottom) logEl.scrollTop = logEl.scrollHeight;
   }
 
@@ -568,6 +571,9 @@
       $('mSamples').value = String(s.samples);
     }
     for(const b of segEl.querySelectorAll('button[data-mode]')) b.disabled = !!s.busy;
+    for(const id of ['mAutoBox', 'mSkipBox', 'mLimit', 'mTarget', 'mSamples']){
+      $(id).disabled = !!s.busy;
+    }
 
     // 首次启动：AI 没配好就弹向导；配好了就关掉
     if(s.setup && s.setup.needed && !wizardOpen && !wizardDismissed) openWizard(s.setup);
@@ -691,11 +697,12 @@
     if(a === 'clear'){ logEl.textContent = ''; return; }
     if(a === 'run' && !confirm(
         '接下来会真的移动鼠标、点击选项。\n\n' +
+        (curMode === 'chapters' ? '章节作业模式会自动保存、提交，并继续下一章，直到未提交列表处理完。\n\n' : '') +
         '确认两件事：\n' +
         '· 浏览器窗口是可见的，没被别的窗口盖住\n' +
         '· 题目页是当前激活的那个标签页\n\n' +
         '跑起来后别去点别的窗口。\n' +
-        '紧急停止：Esc，或把鼠标甩到屏幕左上角。\n\n继续？')) return;
+        '紧急停止：切回本窗口按 Esc，或把鼠标甩到屏幕左上角。\n\n继续？')) return;
     try{
       const r = await bridge.act(a);
       if(r && r.ok === false && r.msg && r.msg !== 'cancelled'){
@@ -707,10 +714,6 @@
   }
 
   btns.forEach(function(b){ b.addEventListener('click', function(){ act(b.dataset.act); }); });
-
-  document.addEventListener('keydown', function(e){
-    if(e.key === 'Escape') act('stop');
-  });
 
   $('topBox').addEventListener('change', function(e){
     bridge.setTop(e.target.checked);

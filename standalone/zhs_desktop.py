@@ -95,11 +95,23 @@ def acquire_single_instance():
     global _MUTEX_HANDLE
     try:
         k32 = ctypes.windll.kernel32
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
         k32.CreateMutexW.restype = ctypes.c_void_p
         _MUTEX_HANDLE = k32.CreateMutexW(None, False, MUTEX_NAME)
         return k32.GetLastError() != ERROR_ALREADY_EXISTS
     except Exception:
         return True          # 拿不到互斥体就别拦用户
+
+
+def release_single_instance():
+    """交接给浏览器子进程前释放锁，避免子进程被当作重复启动。"""
+    global _MUTEX_HANDLE
+    if _MUTEX_HANDLE:
+        k32 = ctypes.windll.kernel32
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        k32.CloseHandle(_MUTEX_HANDLE)
+        _MUTEX_HANDLE = None
 
 
 # ── 找窗口 ─────────────────────────────────────────────────────────────────
@@ -204,9 +216,7 @@ def focus_window(hwnd):
 
 
 # ── 现场取证 / 最小化看门狗 ────────────────────────────────────────────────
-# 有台机器上窗口每 2~3 秒被最小化再还原一次（"在屏幕右边飞来飞去"）。
-# 本机复现不出来，代码里也没有任何对我们窗口调 minimize 的地方 ——
-# 只能是外部程序干的。所以先抓现场：被最小化那一刻谁在前台。
+# 记录窗口最小化时的前台信息，不从轮询推断用户意图，也不强制还原窗口。
 def _clean_text(s, limit=60):
     """窗口标题里什么都有：零宽空格、控制字符、emoji。
     写日志前清一遍，免得日志文件或控制台编码炸掉。"""
@@ -256,18 +266,11 @@ def foreground_info():
         hwnd = ctypes.windll.user32.GetForegroundWindow()
         if not hwnd:
             return '前台窗口=无'
-        title = _clean_text(_win_title(hwnd))
+        title = _win_title(hwnd)
         proc, pid = _win_proc(hwnd)
-        return f'前台窗口="{_clean_text(title)}" 进程={proc} pid={pid}'
+        return f'前台窗口="{title[:60]}" 进程={proc} pid={pid}'
     except Exception:
         return '前台窗口=读取失败'
-
-
-def _is_minimized(hwnd):
-    try:
-        return bool(ctypes.windll.user32.IsIconic(hwnd))
-    except Exception:
-        return False
 
 
 def visible_windows_snapshot(limit=20):
@@ -305,63 +308,26 @@ def tasklist_snapshot():
         return f'(读取失败 {type(e).__name__})'
 
 
-def start_minimize_guard(console, max_fight=5):
-    """窗口被外部反复最小化时的处置。
+def _is_minimized(hwnd):
+    try:
+        return bool(ctypes.windll.user32.IsIconic(hwnd))
+    except Exception:
+        return False
 
-    先还原两次（如果是偶发误触就没事）；30 秒里被压到第 max_fight 次，
-    说明是某个后台程序在跟我们抢 —— 继续对抗只会让窗口一直闪，
-    所以停下来、留证据、告诉用户去找谁。
-    """
+
+def start_minimize_guard(console):
+    """只记录最小化状态的变化；尊重用户最小化和关闭置顶的选择。"""
     if os.environ.get('ZHS_NO_MINIMIZE_GUARD'):
         return None
 
     def loop():
-        last = 0.0
-        hits = 0
-        gave_up = False
-        while True:
-            time.sleep(0.8)
-            try:
-                if console.stop_event.is_set():
-                    return
-            except Exception:
-                pass
+        was_minimized = False
+        while not console.quit_event.wait(0.8):
             hwnd = find_own_window()
-            if not hwnd or not _is_minimized(hwnd):
-                continue
-            now = time.time()
-            if (now - last) > 30.0:
-                hits = 0                      # 跨过 30 秒窗口就重新计数
-            hits += 1
-            last = now
-
-            if hits == 1:
-                rlog('窗口被最小化（第一次，先不干预）。' + foreground_info())
-                continue
-
-            if gave_up:
-                continue
-
-            if hits < max_fight:
-                try:
-                    ctypes.windll.user32.ShowWindow(hwnd, SW_RESTORE)
-                    set_topmost(hwnd, True)
-                    rlog(f'窗口又被最小化，已还原（第 {hits} 次）。' + foreground_info())
-                except Exception as e:
-                    rlog(f'还原失败：{e}。' + foreground_info())
-                continue
-
-            # 有人一直在压 —— 别闪了，留证据然后收手
-            gave_up = True
-            rlog(f'窗口在 30 秒内被最小化 {hits} 次，判定为外部程序干扰，停止对抗')
-            rlog('  当时的前台: ' + foreground_info())
-            rlog('  可见窗口: ' + visible_windows_snapshot())
-            rlog('  进程: ' + tasklist_snapshot())
-            try:
-                ctypes.windll.user32.ShowWindow(hwnd, SW_RESTORE)
-                set_topmost(hwnd, True)
-            except Exception:
-                pass
+            minimized = bool(hwnd and _is_minimized(hwnd))
+            if minimized and not was_minimized:
+                rlog('窗口已最小化（保留用户选择）。' + foreground_info())
+            was_minimized = minimized
 
     t = threading.Thread(target=loop, daemon=True)
     t.start()
@@ -379,6 +345,13 @@ def set_topmost(hwnd, on):
         raise ctypes.WinError()
 
 
+def set_always_on_top(title, on):
+    hwnd = find_own_window(title) or find_any_instance_window()
+    if not hwnd:
+        raise RuntimeError('找不到窗口句柄')
+    set_topmost(hwnd, bool(on))
+
+
 def window_rect(hwnd):
     """窗口在屏幕上的矩形 (l, t, r, b)，拿不到返回 None。"""
     try:
@@ -391,45 +364,37 @@ def window_rect(hwnd):
 
 
 def _rect_far(rect, mine, tol=160):
-    """窗口跑得离"原位"太远了吗（比容差还远）。"""
     if not rect or not mine:
         return False
-    dx = abs(rect[0] - mine[0])
-    dy = abs(rect[1] - mine[1])
-    return dx > tol or dy > tol
+    return abs(rect[0] - mine[0]) > tol or abs(rect[1] - mine[1]) > tol
 
 
 def _is_max_or_off(rect, mine):
-    """被最大化 / 被拉到屏幕外 —— 这两种也算"位置被抢了"。"""
+    """被最大化 / 被拉到屏幕外 —— 也算"位置被抢了"。"""
     if not rect or not mine:
         return False
-    w = rect[2] - rect[0]
-    h = rect[3] - rect[1]
-    w0 = mine[2] - mine[0]
-    h0 = mine[3] - mine[1]
-    # 明显变大（最大化）或者整块跑到可视区外
+    w, h = rect[2] - rect[0], rect[3] - rect[1]
+    w0, h0 = mine[2] - mine[0], mine[3] - mine[1]
     if w > w0 * 1.35 or h > h0 * 1.35:
         return True
-    sw, sh = _work_area()[2], _work_area()[3]
+    _wx, _wy, sw, sh = _work_area()
     return rect[2] < 0 or rect[3] < 0 or rect[0] > sw or rect[1] > sh
 
 
 def start_window_guard(console):
     """
-    守住本窗口的位置。
+    守住本窗口的位置（第二道保险）。
 
-    **这才是"乱飞"的真正原因**：程序在动浏览器窗口的时候
-    （`ScreenReader.bring_to_front()` / `maximize()`），`FindWindowW` 之类
-    的句柄一旦拿到我们这个壳的 hwnd，就会把壳也 SW_MAXIMIZE / SW_MINIMIZE
-    一遍 —— 看起来就是小窗在右边上来下去地飞。两台笔记本都这样，说明跟
-    具体机器无关，是我们自己动的手。
-
-    这里做两件事：
-      1. 每 1 秒记一次位置，被移动/被最大化/被最小化就立刻摆回去
-      2. 每次纠正都写日志（带 hwnd 和矩形），下次能一眼看出是谁干的
+    v1.0.7 查出"小窗乱飞"的根因是 UIA 句柄失效后被复用，我们在动自己的
+    窗口。`_safe_target()` 已经堵住了主要路径；这里再加一层：每秒记一次
+    矩形，被移动/被最大化/被最小化就摆回原位并写日志 —— 万一还有别的东西
+    动它，也能立刻纠回来，并且留下证据。
     """
+    if os.environ.get('ZHS_NO_WINDOW_GUARD'):
+        return None
+
     def loop():
-        time.sleep(1.5)                       # 等窗口自己摆好位置
+        time.sleep(1.5)
         hwnd = find_own_window()
         base = window_rect(hwnd)
         rlog(f'位置守卫启动 hwnd={hwnd} 原位={base}')
@@ -437,7 +402,7 @@ def start_window_guard(console):
         while True:
             time.sleep(1.0)
             try:
-                if console.stop_event.is_set():
+                if console.quit_event.is_set():
                     return
             except Exception:
                 pass
@@ -473,13 +438,6 @@ def start_window_guard(console):
     t = threading.Thread(target=loop, daemon=True)
     t.start()
     return t
-
-
-def set_always_on_top(title, on):
-    hwnd = find_own_window(title) or find_any_instance_window()
-    if not hwnd:
-        raise RuntimeError('找不到窗口句柄')
-    set_topmost(hwnd, bool(on))
 
 
 def is_always_on_top(title=WINDOW_TITLE):
@@ -573,6 +531,11 @@ def _safe_shutdown(httpd):
         httpd.shutdown()
     except Exception:
         pass
+    finally:
+        try:
+            httpd.server_close()
+        except Exception:
+            pass
 
 
 def _console_exe():
@@ -586,13 +549,16 @@ def _console_exe():
     return exe
 
 
-def _relaunch_console(port):
+def _relaunch_console(port, cfg_path=None):
     """在独立控制台里重开一份自己，界面交给默认浏览器。"""
     try:
         import subprocess
         # 父进程持有 UDP/文件句柄都无所谓，控制台是新的，关掉它 = 杀掉子进程
+        argv = [_console_exe(), os.path.abspath(__file__), '--browser', '--port', str(port)]
+        if cfg_path:
+            argv.extend(['--config', os.path.abspath(cfg_path)])
         subprocess.Popen(
-            [_console_exe(), os.path.abspath(__file__), '--browser', '--port', str(port)],
+            argv,
             cwd=HERE, creationflags=CREATE_NEW_CONSOLE,
         )
         return True
@@ -600,10 +566,11 @@ def _relaunch_console(port):
         return False
 
 
-def _fallback_to_console(port, httpd, reason):
+def _fallback_to_console(port, httpd, reason, cfg_path=None):
     """原生窗口这条路断了：让出端口，另起控制台 + 浏览器继续跑。"""
     _safe_shutdown(httpd)
-    if not _relaunch_console(port):
+    release_single_instance()
+    if not _relaunch_console(port, cfg_path):
         return False
     _notify(
         '已切换到浏览器模式',
@@ -644,6 +611,8 @@ def _run_browser_mode(port, httpd, console):
         pass
     finally:
         say('正在退出 ...')
+        console.quit_event.set()
+        console.stop_event.set()
         _safe_shutdown(httpd)
 
 
@@ -675,8 +644,9 @@ def _launch_app_window(url, w, h, x, y):
     argv = [
         exe,
         f'--app={url}',
+        '--user-data-dir=' + os.path.join(HERE, '.browser-profile'),
         f'--window-size={w},{h}',
-        f'--window-position={x},{y}',
+        '--window-position=40,60',
         '--no-first-run',
         '--no-default-browser-check',
     ]
@@ -705,6 +675,7 @@ def _wait_app_window(title, timeout=12.0):
 
 def _run_app_window(port, httpd, console, reason):
     """用 Edge/Chrome 的 --app 窗口顶替原生窗。成功接管返回 True。"""
+    from zhs_web import Handler
     x, y, w, h = window_geometry()
     url = f'http://127.0.0.1:{port}/?shell=pywebview'   # 这个壳会显示「置顶」开关
 
@@ -717,7 +688,7 @@ def _run_app_window(port, httpd, console, reason):
         except Exception:
             pass
         return False
-    rlog(f'Edge 兼容窗口已接管 pid={proc.pid} 位置=({x},{y}) 尺寸={w}x{h}')
+    rlog(f'Edge 兼容窗口已接管 pid={proc.pid} 位置=(40,60) 尺寸={w}x{h}')
 
     # 置顶开关接上：页面上那个开关 → Win32（跟原生窗模式同一套代码）
     def set_top(on):
@@ -732,15 +703,15 @@ def _run_app_window(port, httpd, console, reason):
     except Exception:
         pass
 
-    threading.Thread(
-        target=_notify,
-        args=('已切换到兼容窗口',
-              (reason or '原生窗口起不来').strip()[-500:] + '\n\n'
-              '原生窗口（pywebview）没起来，已改用 Edge 的独立窗口接管。\n'
-              '功能完全一样，「置顶」也能用。\n\n'
-              '关掉那个窗口程序就退出。'),
-        daemon=True,
-    ).start()
+    if reason:
+        threading.Thread(
+            target=_notify,
+            args=('已切换到兼容窗口',
+                  reason.strip()[-500:] + '\n\n'
+                  '原生窗口（pywebview）没起来，已改用 Edge 的独立窗口接管。\n'
+                  '关掉那个窗口程序就退出。'),
+            daemon=True,
+        ).start()
 
     # 窗口关掉就退出：找不到句柄连续 8 秒算关闭
     missing = 0
@@ -748,7 +719,7 @@ def _run_app_window(port, httpd, console, reason):
         while True:
             time.sleep(1.0)
             try:
-                if console.stop_event.is_set():
+                if console.quit_event.is_set():
                     break
             except Exception:
                 pass
@@ -761,6 +732,8 @@ def _run_app_window(port, httpd, console, reason):
     except KeyboardInterrupt:
         pass
     finally:
+        console.quit_event.set()
+        console.stop_event.set()
         _safe_shutdown(httpd)
     return True
 
@@ -793,8 +766,8 @@ def main():
     ap.add_argument('--debug', action='store_true', help='开 WebView2 开发者工具')
     ap.add_argument('--browser', action='store_true',
                     help='不开原生窗口，界面用默认浏览器（原生窗起不来时的兜底）')
-    ap.add_argument('--no-top', action='store_true',
-                    help='不置顶启动（排查"窗口被外部最小化"时用）')
+    ap.add_argument('--native', action='store_true',
+                    help='使用 pywebview 原生窗口（默认使用 Edge/Chrome 独立窗口）')
     args = ap.parse_args()
 
     # ---- 单实例：双击两次不再叠出两个抢置顶的窗口 ----
@@ -825,7 +798,6 @@ def main():
     stale = close_stale_windows()
 
     rlog(f'=== 启动 v{app_version()} pid={os.getpid()} 参数={vars(args)} ===')
-    rlog('进程: ' + tasklist_snapshot())
     if stale:
         threading.Thread(
             target=_notify,
@@ -848,6 +820,11 @@ def main():
     if args.browser:
         return _run_browser_mode(port, httpd, console)
 
+    # 部分机器上的 WinForms/WebView2 窗口会自行最小化。
+    # 优先使用浏览器独立窗口；--native 保留原生模式供排错。
+    if not args.native and _run_app_window(port, httpd, console, None):
+        return
+
     # ---- 原生窗这条路：任何一步挂了都退到浏览器模式 ----
     try:
         import webview
@@ -862,21 +839,19 @@ def main():
 
         x, y, w, h = window_geometry()
         wa = _work_area()
-        rlog(f'工作区={wa} 窗口位置=({x},{y}) 尺寸={w}x{h}')
+        rlog(f'工作区={wa} 原生窗口居中，逻辑尺寸={w}x{h}')
         url = f'http://127.0.0.1:{port}/?shell=pywebview'
-
-        want_top = not (args.no_top or os.environ.get('ZHS_NO_TOPMOST'))
-        rlog(f'置顶启动={want_top}')
 
         window = webview.create_window(
             WINDOW_TITLE,
             url=url,
             width=w, height=h,
-            x=x, y=y,
+            # pywebview 会按 DPI 缩放位置；工作区来自 Win32，坐标单位可能不同。
+            # 让 WinForms 按实际显示器居中，避免把右侧坐标再次放大到屏幕外。
             min_size=(560, 430),
             resizable=True,
             background_color='#0d0e12',
-            on_top=want_top,        # ← 真·置顶，默认开
+            on_top=True,            # ← 真·置顶，默认开
             text_select=True,
             confirm_close=False,
         )
@@ -892,6 +867,7 @@ def main():
             # 别让鼠标留在半路上
             try:
                 console.stop_event.set()
+                console.quit_event.set()
             except Exception:
                 pass
             # shutdown() 会一直阻塞到 serve_forever 退出；在 UI 线程里直接调用
@@ -926,7 +902,7 @@ def main():
         except Exception:
             pass
 
-        rlog(f'原生窗已创建 {w}x{h} @ ({x},{y})，开始 webview.start()')
+        rlog(f'原生窗已创建 {w}x{h}（自动居中），开始 webview.start()')
         start_minimize_guard(console)
         start_window_guard(console)
         webview.start(debug=args.debug)
@@ -940,10 +916,12 @@ def main():
         if _run_app_window(port, httpd, console, tb):
             return
         # 三级：控制台 + 默认浏览器
-        if _fallback_to_console(port, httpd, tb):
+        if _fallback_to_console(port, httpd, tb, args.config):
             return
         raise
     finally:
+        console.quit_event.set()
+        console.stop_event.set()
         _safe_shutdown(httpd)
 
 

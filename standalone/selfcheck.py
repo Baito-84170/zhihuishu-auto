@@ -121,6 +121,40 @@ def check_deps():
     return ok
 
 
+def check_mouse_motion():
+    """实际计算运动曲线；只 import pyautogui 检不出可选依赖缺失。"""
+    say('--- 鼠标平滑移动计算（不会移动鼠标）---')
+    try:
+        import zhs_standalone as core
+        values = [core.ease_out_quad(t) for t in (0, 0.5, 1)]
+        if values != [0, 0.75, 1]:
+            raise ValueError(f'运动曲线结果异常: {values}')
+        say('  [OK]   内置平滑曲线可用，不依赖 pytweening')
+        say('')
+        return True
+    except Exception as e:
+        say(f'  [FAIL] 鼠标移动计算: {type(e).__name__}: {e}')
+        say('')
+        return False
+
+
+def check_popup_assets():
+    say('--- 成绩弹窗图片识别资源 ---')
+    try:
+        from zhs_popup_vision import _template
+        for name in ('result-return.png', 'result-practice.png'):
+            image = _template(name)
+            if image.width < 40 or image.height < 10:
+                raise ValueError(f'{name} 尺寸异常')
+        say('  [OK]   返回作业考试/练一练双模板可用')
+        say('')
+        return True
+    except Exception as e:
+        say(f'  [FAIL] 图片识别资源: {type(e).__name__}: {e}')
+        say('')
+        return False
+
+
 def check_clr():
     say('--- .NET（pythonnet 需要）---')
     try:
@@ -294,6 +328,8 @@ def main():
 
     check_paths()
     ok = check_deps()
+    ok = check_mouse_motion() and ok
+    ok = check_popup_assets() and ok
     ok = check_clr() and ok
     check_pythonnet_files()
     ok = check_uia_dlls() and ok

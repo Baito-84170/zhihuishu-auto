@@ -14,7 +14,7 @@ if not exist "runtime\python.exe" goto :broken
 rem Strip the mark-of-the-web from the downloaded zip, otherwise Windows may
 rem refuse to run python.exe before it prints anything.
 powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command ^
- "Get-ChildItem -LiteralPath '%~dp0' -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue" 2>nul
+ "Get-ChildItem -LiteralPath '.' -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue" 2>nul
 
 echo ============================================================
 echo  [1/2] environment self-check
