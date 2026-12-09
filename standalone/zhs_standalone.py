@@ -155,6 +155,12 @@ DEFAULT_CONFIG = {
         "max_pages": 40,
         # 遇到验证码就停手，交给人点
         "stop_on_captcha": True,
+        # 交卷后把结果页上的「正确答案」抄进题库（bank.json）。
+        # 下一次遇到同一题直接命中，既省钱又不会重蹈上次的错。
+        "grab_answers": True,
+        # 是否把提交后的整页文字存进 result_page.txt（排查用）
+        "dump_result": True,
+        "dump_limit": 5,
     },
 }
 
@@ -1411,6 +1417,46 @@ class Solver:
                 self.bank = {norm(k): v for k, v in raw.items()}
             except Exception as e:
                 self.log(f'⚠ 题库载入失败: {e}')
+
+    def remember_answers(self, pairs):
+        """
+        把交卷后抄到的标准答案写进题库并落盘。
+
+        pairs: [(题干, 'B'), ...] 或 [(题干, ('对',)), ...]（判断题已换算成文本）
+
+        返回**新增/更新**的条数。已有条目如果值一样就跳过，不一样就覆盖 ——
+        后交的卷比先前的推测更可信。
+        """
+        if not pairs:
+            return 0
+        added = 0
+        for stem, ans in pairs:
+            k = norm(stem)
+            if not k:
+                continue
+            if self.bank.get(k) == ans:
+                continue
+            self.bank[k] = ans
+            added += 1
+        if added:
+            self.save_bank()
+        return added
+
+    def save_bank(self, cfg=None):
+        """题库落盘。先写临时文件再替换，避免写一半断电把题库弄坏。"""
+        cfg = cfg or self.cfg
+        path = resolve_side_file(cfg.get('bank_path'), 'bank.json')
+        if not path:
+            return False
+        try:
+            tmp = path + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(self.bank, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+            return True
+        except Exception as e:
+            self.log(f'⚠ 题库保存失败: {e}')
+            return False
 
     def solve(self, q):
         k = q['key']
@@ -2755,6 +2801,11 @@ def solve_mastery_exam(reader, clicker, solver, cfg, should_stop=None, log=print
             _DUMP_COUNT['n'] += 1
             log(f'    📄 结果页已存到 result_page.txt（第 {_DUMP_COUNT["n"]} 次）')
 
+    # 顺手把这一页上的「正确答案」抄进题库 —— 下次同题直接命中，
+    # 不用再花钱问 AI，也不会重蹈上次的错误。
+    if m.get('grab_answers', True) and solver is not None:
+        collect_answers_from_page(reader, solver, cfg, log=log)
+
     return 'submitted', total
 
 
@@ -3153,6 +3204,112 @@ def dump_page_text(reader, tag, path):
 
 
 _DUMP_COUNT = {'n': 0}
+
+
+# ══════════════════════════════════════════════════════════════════
+#  交卷后自动收录标准答案（借鉴 baiyi116/zhihuishu-auto-study）
+# ══════════════════════════════════════════════════════════════════
+# 思路：交完卷那一页（解析页/结果页）往往写着「正确答案：B」。
+# 把它抄进 bank.json，下次同一题就是"照着抄"而不是"再猜一次" ——
+# 这是把正确率真正推上去的唯一可持续办法。
+#
+# 和原实现的区别：
+#   · 它用 stem 去空白后取前 60 字当键；我们用 norm()，跟查题走同一套归一化，
+#     否则存进去的东西自己查不出来
+#   · 它不看题目类型，直接存字母；我们对判断题做语义换算，避免 A/B 顺序
+#     不同导致的系统性答反（我们踩过这个坑）
+#   · 它只保存一份；我们按"题干 → 答案"合并进 bank.json，保留已有条目
+ANSWER_GRAB_RE = re.compile(
+    r'(?:正确答案|参考答案|正确选项)\s*[:：]?\s*([A-Ha-h]{1,8}(?:\s*[,，、/]\s*[A-Ha-h])*)')
+# 有些页面的判断题不写字母，直接写「正确答案：对 / 错 / √ / ×」
+ANSWER_JUDGE_RE = re.compile(
+    r'(?:正确答案|参考答案|正确选项)\s*[:：]?\s*(对|错|正确|错误|√|×|✓|✗|是|否)\s*$')
+# 成绩页常见的题型标注
+TYPE_HINT_RE = re.compile(r'(单选题|多选题|判断题|不定项)')
+
+
+def parse_answer_lines(lines):
+    """
+    从一页文字里捞出 (题干, 答案字母) 对。
+
+    页面结构各不相同，这里只做"够用"的启发式：
+      · 遇到「正确答案：X」就把它挂到**最近一个像题干的文本**上
+      · 一段文字长度在 6~200 之间、不是选项行、不是答案行，就当题干
+    返回 [(stem, 'B'), ...]，已去重。
+    """
+    out = []
+    cur_stem = None
+    seen = set()
+    for raw in lines or []:
+        t = (raw or '').strip()
+        if not t or len(t) > 300:
+            continue
+        m = ANSWER_GRAB_RE.search(t)
+        if m:
+            letters = re.sub(r'[^A-Ha-h]', '', m.group(1)).upper()
+            if letters and cur_stem:
+                key = (norm(cur_stem), letters)
+                if key not in seen:
+                    seen.add(key)
+                    out.append((cur_stem, letters))
+            continue
+        mj = ANSWER_JUDGE_RE.search(t)
+        if mj:
+            # 判断题文字答案：直接存「对」/「错」。
+            # Solver.solve → targets_for 会把语义答案按**选项文本**去匹配，
+            # 不受 A/B 顺序随机的影响（这正是我们踩过的坑）。
+            word = '对' if mj.group(1) in ('对', '正确', '√', '✓', '是') else '错'
+            if cur_stem:
+                key = (norm(cur_stem), word)
+                if key not in seen:
+                    seen.add(key)
+                    out.append((cur_stem, word))
+            continue
+        # 选项行（A. xxx / A、xxx）不算题干
+        if re.match(r'^\s*[A-Ha-h]\s*[.、．)）]', t):
+            continue
+        # 分数、按钮、导航这些也不算
+        if t in ('提交', '下一题', '上一题', '返回', '确定', '取消'):
+            continue
+        if re.search(r'(得分|满分|掌握度|用时|正确率)', t):
+            continue
+        if 6 <= len(t) <= 200:
+            cur_stem = t
+    return out
+
+
+def collect_answers_from_page(reader, solver, cfg, log=print):
+    """
+    交卷后立刻调用：把这一页上的标准答案收进题库。
+
+    返回收录条数。任何异常都吞掉 —— 收答案是"锦上添花"，
+    绝不能因为它把主流程搞挂。
+    """
+    try:
+        if solver is None:
+            return 0
+        items = []
+        for fn in (lambda: reader.read(), lambda: reader.read_window()):
+            try:
+                items.extend(fn() or [])
+            except Exception:
+                pass
+        lines = []
+        seen = set()
+        for it in items:
+            t = (it.get('text') or '').strip()
+            if t and t not in seen:
+                seen.add(t)
+                lines.append(t)
+        pairs = parse_answer_lines(lines)
+        if not pairs:
+            return 0
+        added = solver.remember_answers(pairs)
+        if added:
+            log(f'    📥 收录了 {added} 道题的标准答案（题库共 {len(solver.bank)} 条）')
+        return added
+    except Exception:
+        return 0
 
 
 def read_result_pct(reader):

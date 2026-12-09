@@ -248,8 +248,22 @@ def _click(reader, clicker, target, stop, log):
         raise FlowError(f'未能点击「{target["text"]}」')
 
 
-def finish_assignment(reader, clicker, cfg, stop, log, name=''):
-    """保存最后一题，只在看到成功结果或未提交列表后确认提交成功。"""
+def _grab(reader, cfg, solver, log):
+    """交卷后抄标准答案。失败一律吞掉，绝不影响主流程。"""
+    if solver is None or not (cfg.get('chapters') or {}).get('grab_answers', True):
+        return 0
+    try:
+        return core.collect_answers_from_page(reader, solver, cfg, log=log)
+    except Exception:
+        return 0
+
+
+def finish_assignment(reader, clicker, cfg, stop, log, name='', solver=None):
+    """保存最后一题，只在看到成功结果或未提交列表后确认提交成功。
+
+    solver 传进来时，会在确认成功后就地收集标准答案写进题库 ——
+    这一页通常写着「正确答案：X」，抄下来下次同题直接命中。
+    """
     if cfg.get('dry_run'):
         log('（干跑：不保存、不提交）')
         return False
@@ -257,6 +271,7 @@ def finish_assignment(reader, clicker, cfg, stop, log, name=''):
         items = _read(reader, stop, include_overlays=True)
         if is_result_popup(items):
             log('✅ 已显示成绩结果，不再重复保存或提交')
+            _grab(reader, cfg, solver, log)
             return True
         pending_confirm = confirmation_button(items)
         if not pending_confirm and not core.looks_like_exam(items):
@@ -305,6 +320,7 @@ def finish_assignment(reader, clicker, cfg, stop, log, name=''):
         if wait_page(reader, result, cfg, stop, include_overlays=True) is None:
             raise FlowError('未看到提交成功的结果，停止；不会重复点击提交')
         log('✅ 已确认作业提交成功')
+        _grab(reader, cfg, solver, log)
         return True
     except FlowStopped:
         raise
@@ -313,10 +329,13 @@ def finish_assignment(reader, clicker, cfg, stop, log, name=''):
         return False
 
 
-def return_to_assignments(reader, clicker, cfg, stop, log):
+def return_to_assignments(reader, clicker, cfg, stop, log, solver=None):
     for attempt in range(5):
         items = _read(reader, stop, include_overlays=True)
         result_popup = is_result_popup(items)
+        if result_popup:
+            # 成绩弹窗就在眼前，趁关掉之前把标准答案抄下来
+            _grab(reader, cfg, solver, log)
         if not result_popup and is_assignment_list(items):
             return items
         if attempt == 4:
@@ -424,11 +443,12 @@ def run_chapters(cfg, should_stop=None, log=print):
         if not reader.activate():
             raise FlowError('无法激活题目浏览器')
         clicker = core.Clicker(cfg)
+        solver = core.Solver(cfg, log=log)
         done = set()
         if is_result_popup(items) or confirmation_button(items):
             name = chapter_title(items)
             already_submitted = is_result_popup(items)
-            if not already_submitted and not finish_assignment(reader, clicker, cfg, stop, log, name):
+            if not already_submitted and not finish_assignment(reader, clicker, cfg, stop, log, name, solver=solver):
                 raise FlowError('提交确认未完成，停止后续章节')
             if name:
                 done.add(name)
@@ -437,8 +457,7 @@ def run_chapters(cfg, should_stop=None, log=print):
                 log('↻ 从成绩弹窗恢复，直接返回作业列表')
             else:
                 stats['chapters'] += 1
-            return_to_assignments(reader, clicker, cfg, stop, log)
-        solver = core.Solver(cfg, log=log)
+            return_to_assignments(reader, clicker, cfg, stop, log, solver=solver)
         if not core.preflight_quota(cfg, log):
             return stats
         for _ in range(max(0, int(settings['max_chapters']) - stats['chapters'])):
@@ -486,7 +505,7 @@ def run_chapters(cfg, should_stop=None, log=print):
                             raise FlowError('末题页面未就绪，未提交')
                         if question_signature(core.group_questions(items)) != signature:
                             raise FlowError('确认末题时题目发生变化，未提交')
-                        if not finish_assignment(reader, clicker, cfg, stop, log, name):
+                        if not finish_assignment(reader, clicker, cfg, stop, log, name, solver=solver):
                             raise FlowError('提交未完成，停止后续章节')
                         break
                 _click(reader, clicker, following, stop, log)
@@ -495,7 +514,7 @@ def run_chapters(cfg, should_stop=None, log=print):
                 raise FlowError('本章题目页数达到上限，未提交')
             stats['chapters'] += 1
             done.add(name)
-            return_to_assignments(reader, clicker, cfg, stop, log)
+            return_to_assignments(reader, clicker, cfg, stop, log, solver=solver)
         else:
             log('⚠ 已达到本次章节数上限')
     except FlowStopped as error:

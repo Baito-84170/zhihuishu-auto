@@ -199,9 +199,18 @@ def main():
     removed = []
     for name in JUNK:
         p = os.path.join(OUT, name)
-        if os.path.exists(p):
-            os.remove(p)
+        if not os.path.exists(p):
+            continue
+        try:
+            if os.path.isdir(p):
+                # .browser-profile 是目录（几百 MB 的 Edge 配置），得整棵删
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                os.remove(p)
             removed.append(name)
+        except Exception as e:
+            # 被占用时也不要让打包失败，记一笔继续 —— 最后还有 zip 自检兜底
+            print(f'  ⚠ 删不掉 {name}: {e}')
     for root, dirs, _files in os.walk(OUT):
         if '__pycache__' in dirs:
             shutil.rmtree(os.path.join(root, '__pycache__'), ignore_errors=True)

@@ -60,7 +60,9 @@
     "_max_passes": "最多跑几遍（通常 1 就够，当场重做已经解决问题）",
     "dump_result": true,
     "_dump_result": "提交后把结果页整页文字存到 result_page.txt（先存 5 次，别越攒越大）",
-    "dump_limit": 5
+    "dump_limit": 5,
+    "grab_answers": true,
+    "_grab_answers": "交卷后把结果页上的「正确答案」抄进题库，下次同题直接命中"
   },
   "smooth_move": true,
   "chapters": {
@@ -73,6 +75,7 @@
     "list_scroll_limit": 60,
     "fast_click": true,
     "chapter_open_timeout": 30,
-    "chapter_open_delay": 1.2
+    "chapter_open_delay": 1.2,
+    "grab_answers": true
   }
 }

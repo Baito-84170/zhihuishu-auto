@@ -848,6 +848,60 @@ _sr.win = None
 eq('win 为 None 时 maximize 不炸', _sr.maximize(), False)
 eq('win 为 None 时 bring_to_front 不炸', _sr.bring_to_front(tries=1), False)
 
+print('\n[35] 交卷后自动收录标准答案')
+_page = [
+    '第1题  下列关于计算机的说法正确的是',
+    'A. 计算机可以思考',
+    'B. 计算机只能执行指令',
+    '正确答案：B',
+    '第2题  判断题：TCP 是可靠传输协议',
+    'A. 对',
+    'B. 错',
+    '参考答案：A',
+    '第3题  判断题：UDP 保证顺序',
+    '正确答案：错',
+    '本次得分 60',
+]
+_pairs = Z.parse_answer_lines(_page)
+eq('解析出 3 道题', len(_pairs), 3)
+eq('字母答案', _pairs[0][1], 'B')
+eq('判断题字母答案保留字母', _pairs[1][1], 'A')
+eq('判断题文字答案存成「错」', _pairs[2][1], '错')
+eq('题干去掉了题号', '第1题' not in _pairs[0][0], False)
+eq('选项行不被当成题干',
+   all(not p[0].startswith('A.') and not p[0].startswith('B.') for p in _pairs), True)
+eq('得分行不干扰解析', len([p for p in _pairs if '得分' in p[0]]), 0)
+eq('空页面返回空', Z.parse_answer_lines([]), [])
+eq('没有答案行时返回空', Z.parse_answer_lines(['随便一段题干文字']), [])
+
+# 收录进题库：新增 + 去重 + 覆盖
+import tempfile as _tf
+_d = _tf.mkdtemp()
+_cfg = {'bank_path': _os.path.join(_d, 'bank.json'), 'ai': {'enabled': False}}
+_sol = Z.Solver(_cfg, log=lambda *a: None)
+eq('首次收录 3 条', _sol.remember_answers(_pairs), 3)
+eq('题库条数', len(_sol.bank), 3)
+eq('重复收录不新增', _sol.remember_answers(_pairs), 0)
+eq('答案变了会覆盖', _sol.remember_answers([(_pairs[0][0], 'C')]), 1)
+eq('覆盖后是新值', _sol.bank[Z.norm(_pairs[0][0])], 'C')
+eq('题库已落盘', _os.path.exists(_os.path.join(_d, 'bank.json')), True)
+
+# 存进去的答案能被 solve() 查出来（归一化一致，别存了查不到）
+_sol2 = Z.Solver(_cfg, log=lambda *a: None)
+_q = {'key': Z.norm(_pairs[1][0]), 'type': 'judge', 'stem': _pairs[1][0],
+      'options': [{'letter': 'A', 'label': '对'}, {'letter': 'B', 'label': '错'}]}
+_ans, _src = _sol2.solve(_q)
+eq('二次启动能命中题库', _src, '题库')
+eq('命中的答案是 A', _ans, 'A')
+_q2 = {'key': Z.norm(_pairs[2][0]), 'type': 'judge', 'stem': _pairs[2][0],
+       'options': [{'letter': 'A', 'label': '对'}, {'letter': 'B', 'label': '错'}]}
+eq('判断题「错」映射到 B',
+   [o['letter'] for o in Z.targets_for(_q2, '错')], ['B'])
+eq('判断题「错」映射到 A 顺序颠倒时也对',
+   [o['letter'] for o in Z.targets_for(
+       {'type': 'judge', 'options': [{'letter': 'A', 'label': '错'},
+                                     {'letter': 'B', 'label': '对'}]}, '错')], ['A'])
+
 print('\n' + '=' * 52)
 print(f'通过 {PASS} / 失败 {FAIL} / 共 {PASS + FAIL}')
 print('=' * 52)
