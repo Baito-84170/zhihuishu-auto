@@ -858,8 +858,16 @@ EXAM_HINT_RE = re.compile(r'提交作业|下一题|上一题|保存作业|总题
 MASTERY_HINT_RE = re.compile(r'知识点总数|平均掌握度|掌握度热力图|提升掌握度|遗漏点|薄弱点个数|免考个数')
 # 点进某个知识点之后那张小测页的特征文本
 MASTERY_EXAM_HINT_RE = re.compile(r'测试题目|答题卡|提升掌握度')
-# 方框悬浮出来那个「提升掌握度」按钮
-OPEN_TILE_BTN_RE = re.compile(r'^\s*(提升掌握度|去提升|开始测试|开始答题|去答题)\s*$')
+# 方框悬浮出来那个「提升掌握度」按钮。
+# 文案随方框状态和课程版本变：做过的写「提升掌握度 / 去提升」，
+# 没做过的（灰·未做）实测会写「去练习 / 开始练习 / 去学习」之类。
+# 只认前一种的话，新号第一次跑会一个方框都打不开 —— 用户截图里就是这个。
+OPEN_TILE_BTN_RE = re.compile(
+    r'^\s*(提升掌握度|去提升|开始测试|开始答题|去答题'
+    r'|去练习|开始练习|去做题|开始做题|去学习|开始学习)\s*$')
+# 兜底：短、且带这些词的，也当开方框按钮（防文案再变）
+OPEN_TILE_BTN_FUZZY_RE = re.compile(r'(掌握度|练习|做题|答题|测试|学习)')
+
 # 小测答完后用来退出的按钮（实测这页没有，得靠 Alt+←）
 EXIT_BTN_RE = re.compile(r'^\s*(返回|返回列表|退出|关闭|完成|我知道了|结束)\s*$')
 # 验证码。看到就停手，不硬冲
@@ -2644,20 +2652,61 @@ def open_mastery_tile(reader, clicker, tile, cfg, should_stop=None, log=print):
     m = cfg.get('mastery') or {}
     stop = should_stop or (lambda: False)
 
-    def _find_open_btn():
-        for it in reader.read():
-            if OPEN_TILE_BTN_RE.match(it['text'].strip()) and it['w'] > 24:
-                return it
-        # 悬浮层/弹层有时挂在 Document 外面，整窗再找一次
-        for it in reader.read_window():
-            if OPEN_TILE_BTN_RE.match(it['text'].strip()) and it['w'] > 24:
-                return it
+    def _read_all():
+        """先读当前 Document，再兜底读整窗（悬浮层有时挂在 Document 外面）。"""
+        items = []
+        try:
+            items.extend(reader.read() or [])
+        except Exception:
+            pass
+        try:
+            items.extend(reader.read_window() or [])
+        except Exception:
+            pass
+        return items
+
+    def _near(items, tile, limit=520):
+        """按离方框中心的距离排序 —— 页面上别处也可能有「去练习」按钮。"""
+        def d(it):
+            return abs(it['cx'] - tile['cx']) + abs(it['cy'] - tile['cy'])
+        cands = [it for it in items if d(it) <= limit]
+        cands.sort(key=d)
+        return cands
+
+    def _find_open_btn(tile):
+        items = _read_all()
+        # 1) 精确文案，取最近的那个
+        exact = [it for it in _near(items, tile)
+                 if OPEN_TILE_BTN_RE.match(it['text'].strip()) and it['w'] > 10]
+        if exact:
+            return exact[0]
+        # 2) 文案变了：短 + 带关键词 + 够宽，同样取最近的
+        fuzzy = [it for it in _near(items, tile, limit=360)
+                 if (len(it['text'].strip()) <= 12 and it['w'] > 10
+                     and OPEN_TILE_BTN_FUZZY_RE.search(it['text']))]
+        if fuzzy:
+            log(f'    · 按模糊匹配认到按钮「{fuzzy[0]["text"].strip()}」')
+            return fuzzy[0]
         return None
+
+    def _dump_nearby(tile):
+        """失败了就把方框附近到底有什么打出来，省得靠猜。"""
+        try:
+            items = _read_all()
+            near = _near(items, tile, limit=420)
+            shown = [f'「{it["text"].strip()[:14]}」' for it in near
+                     if it['text'].strip()][:10]
+            if shown:
+                log('      方框附近实际有：' + ' '.join(shown))
+            else:
+                log('      方框附近一个可见文字都没有（悬浮可能没生效）')
+        except Exception:
+            pass
 
     btn = None
     for attempt in range(4):
         if attempt:
-            log(f'    · 还没出「提升掌握度」，重试第 {attempt} 次')
+            log(f'    · 还没出开方框的按钮，重试第 {attempt} 次')
             # 万一被误点出详情浮层，先 Esc 关掉
             try:
                 pyautogui.press('esc')
@@ -2674,12 +2723,13 @@ def open_mastery_tile(reader, clicker, tile, cfg, should_stop=None, log=print):
         _hover_tile(clicker, tile)
         if not sleep_interruptible(0.7, stop):
             return False
-        btn = _find_open_btn()
+        btn = _find_open_btn(tile)
         if btn:
             break
 
     if not btn:
-        log('    ✗ 找不到「提升掌握度」—— 方框可能只是跳详情，或页面结构变了')
+        log('    ✗ 找不到打开方框的按钮（提升掌握度/去练习 之类）')
+        _dump_nearby(tile)
         return False
 
     log(f'    → 点「{btn["text"].strip()}」 ({btn["cx"]},{btn["cy"]})')
@@ -3601,6 +3651,11 @@ def run_mastery_loop(cfg, should_stop=None, log=print, limit=None):
             # 跑一趟就把 114 个全部做完，而不是反复重跑。
             settled = False
             skip_tile = False
+            # status 必须在这里先初始化。下面有两条 break 路径
+            # （方框已是绿的 / 打不开）在 solve_mastery_exam() 之前就跳出，
+            # 等到后面才赋值的话，第一轮就 UnboundLocalError ——
+            # 只要有一个方框打不开就整趟崩掉，用户看到的就是这个。
+            status = ''
             for attempt in range(1, max_attempts + 1):
                 if stop() or halt:
                     break

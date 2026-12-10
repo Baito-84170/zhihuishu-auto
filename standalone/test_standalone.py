@@ -436,7 +436,7 @@ eq('没有提交按钮时返回 None', find_submit_button([mk2('上一题', 619,
 print('\n[23] 知识点掌握度：页面判定 & 方框名单')
 from zhs_standalone import (looks_like_mastery, looks_like_mastery_exam,
                             has_captcha, looks_like_kp_name, read_mastery_grid,
-                            OPEN_TILE_BTN_RE, EXIT_BTN_RE)
+                            OPEN_TILE_BTN_RE, OPEN_TILE_BTN_FUZZY_RE, EXIT_BTN_RE)
 
 grid_page = [mk('知识点总数', 100, 300), mk('掌握度热力图', 100, 900),
              mk('政治安全的内涵', 100, 1200)]
@@ -479,6 +479,14 @@ for text, want in [
 eq('「提升掌握度」按钮正则', bool(OPEN_TILE_BTN_RE.match('提升掌握度')), True)
 eq('普通按钮不算开方框', bool(OPEN_TILE_BTN_RE.match('提交')), False)
 eq('返回按钮正则', bool(EXIT_BTN_RE.match('返回列表')), True)
+
+# 灰色（未做）方框的按钮文案不是「提升掌握度」——
+# 用户截图里 114 个方框全灰、第一个就打不开，就是因为旧正则只认 5 种写法。
+for _label in ('去练习', '开始练习', '去做题', '去学习', '开始学习', '去答题'):
+    eq(f'未做方框按钮: {_label}', bool(OPEN_TILE_BTN_RE.match(_label)), True)
+eq('模糊兜底认「去练习」', bool(OPEN_TILE_BTN_FUZZY_RE.search('去练习')), True)
+eq('模糊兜底不认「提交」', bool(OPEN_TILE_BTN_FUZZY_RE.search('提交')), False)
+eq('模糊兜底不认「知识点总数」', bool(OPEN_TILE_BTN_FUZZY_RE.search('知识点总数')), False)
 
 
 class FakeReader:
