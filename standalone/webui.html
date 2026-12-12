@@ -249,6 +249,10 @@
     <label class="switch hidden" id="mSkip" title="跳过已经跑过的知识点（记在 mastery_state.json）">
       <input type="checkbox" id="mSkipBox" checked><span class="track"></span>跳过已完成
     </label>
+    <label class="switch hidden" id="sdWrap"
+           title="任务真正全部做完后自动关机。被终止、出错、额度用完、碰到验证码都不会关；下达后还有 60 秒可取消（shutdown /a）">
+      <input type="checkbox" id="sdBox"><span class="track"></span>完成关机
+    </label>
     <span class="hidden" id="mLimitWrap">
       <span class="k">本次跑</span>
       <input id="mLimit" type="number" min="0" step="1" value="0" title="0 = 全部">
@@ -435,6 +439,8 @@
     }
     $('mAuto').classList.toggle('hidden', curMode !== 'mastery');
     $('mSkip').classList.toggle('hidden', curMode !== 'mastery');
+    // 完成关机：掌握度和章节都能判断"做完了"，常规考试不行
+    $('sdWrap').classList.toggle('hidden', curMode === 'exam');
     $('mLimitWrap').classList.toggle('hidden', curMode !== 'mastery');
     $('mTargetWrap').classList.toggle('hidden', curMode !== 'mastery');
     $('mSamplesWrap').classList.toggle('hidden', curMode !== 'mastery');
@@ -449,7 +455,8 @@
       skip_done: $('mSkipBox').checked,
       limit: parseInt($('mLimit').value || '0', 10) || 0,
       target_pct: parseInt($('mTarget').value || '100', 10) || 100,
-      samples: parseInt($('mSamples').value || '1', 10) || 1
+      samples: parseInt($('mSamples').value || '1', 10) || 1,
+      auto_shutdown: $('sdBox').checked
     };
     try{
       const r = await bridge.setMode(payload);
@@ -468,6 +475,17 @@
   $('mLimit').addEventListener('change', pushMode);
   $('mTarget').addEventListener('change', pushMode);
   $('mSamples').addEventListener('change', pushMode);
+  $('sdBox').addEventListener('change', function(){
+    if($('sdBox').checked && !confirm(
+        '开启后，任务**真正全部做完**时会自动关机。\n\n' +
+        '· 被「终止」、出错、额度用完、碰到验证码 —— 都不会关机\n' +
+        '· 下达关机后还有 60 秒，可以运行 shutdown /a 取消\n\n' +
+        '适合挂机跑一整晚。确认开启？')) {
+      $('sdBox').checked = false;
+      return;
+    }
+    pushMode();
+  });
 
   /* 重新配置 AI：把 ai.mode / key / 额度码清掉，向导会在下一次轮询时自己弹出来 */
   const resetEl = $('reset-ai');
@@ -570,8 +588,9 @@
     if(s.samples && document.activeElement !== $('mSamples')){
       $('mSamples').value = String(s.samples);
     }
+    if(s.auto_shutdown !== undefined) $('sdBox').checked = !!s.auto_shutdown;
     for(const b of segEl.querySelectorAll('button[data-mode]')) b.disabled = !!s.busy;
-    for(const id of ['mAutoBox', 'mSkipBox', 'mLimit', 'mTarget', 'mSamples']){
+    for(const id of ['mAutoBox', 'mSkipBox', 'mLimit', 'mTarget', 'mSamples', 'sdBox']){
       $(id).disabled = !!s.busy;
     }
 

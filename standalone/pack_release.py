@@ -222,9 +222,31 @@ def main():
     zip_path = os.path.join(DIST, ZIP_NAME)
     if os.path.exists(zip_path + '.zip'):
         os.remove(zip_path + '.zip')
-    shutil.make_archive(zip_path, 'zip', root_dir=DIST,
-                        base_dir=os.path.basename(OUT))
     final = zip_path + '.zip'
+    # 不用 shutil.make_archive：它会把 .browser-profile 里的 lockfile 一起塞进去，
+    # 而那个文件常被正在跑的 Edge 占着，直接 PermissionError 打包失败。
+    # 自己走一遍，遇到不该发的目录整棵跳过。
+    skip_dirs = set(JUNK) | {'__pycache__'}
+    total = 0
+    with zipfile.ZipFile(final, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        for root, dirs, files in os.walk(OUT):
+            rel_root = os.path.relpath(root, OUT)
+            # 原地改 dirs，os.walk 就不会往里走
+            dirs[:] = [d for d in dirs if d not in skip_dirs]
+            for name in files:
+                if name.endswith('.pyc'):
+                    continue
+                full = os.path.join(root, name)
+                if rel_root == '.':
+                    arc = os.path.join(os.path.basename(OUT), name)
+                else:
+                    arc = os.path.join(os.path.basename(OUT), rel_root, name)
+                try:
+                    z.write(full, arc.replace('\\', '/'))
+                    total += 1
+                except PermissionError:
+                    print(f'  ⚠ 跳过被占用的文件: {arc}')
+    print(f'  写入 {total} 个文件')
 
     print('=== 自检 ===')
     import re

@@ -29,6 +29,9 @@
   "click_offset_x": 0,
   "verify_before_click": true,
   "auto_submit": false,
+  "auto_shutdown": false,
+  "_auto_shutdown": "任务真正全部做完后自动关机。被终止/出错/额度用完/验证码都不关；下达后有 60 秒可 shutdown /a 取消",
+  "auto_shutdown_delay": 60,
   "_auto_submit": "true=答完最后一题自动提交。提交不可逆，默认关",
   "mastery": {
     "_说明": "只在 mode=mastery 时生效。一个知识点就是一次独立小测（实测 5 题）",

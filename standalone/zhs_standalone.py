@@ -31,6 +31,7 @@ import os
 import random
 import re
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -85,6 +86,11 @@ DEFAULT_CONFIG = {
     # 答完最后一题后自动点「提交」。默认关 —— 提交不可逆，
     # 要开就在 config.json 里写 "auto_submit": true。
     "auto_submit": False,
+    # 任务**真正全部做完**之后自动关机（挂机跑一整晚用得上）。
+    # 只在"做完了"时触发：被终止、出错、额度用完、碰到验证码、到次数上限
+    # 一律不关。下达关机命令后还有 60 秒可以 `shutdown /a` 反悔。
+    "auto_shutdown": False,
+    "auto_shutdown_delay": 60,
     "ai": {
         "enabled": False,
         # "" = 还没选；"self" = 用用户自己的 key；"author" = 走作者的中转服务
@@ -3454,7 +3460,10 @@ def run_mastery_loop(cfg, should_stop=None, log=print, limit=None):
     stats = {'tiles': 0, 'todo': 0, 'done': 0, 'failed': 0, 'questions': 0,
              'submitted': 0, 'captcha': 0, 'passes': 0, 'stopped': False,
              'greens_checked': 0, 'greens_bad': 0,
-             'bank': 0, 'ai': 0, 'miss': 0, 'unmap': 0}
+             'bank': 0, 'ai': 0, 'miss': 0, 'unmap': 0,
+             # 真的全部做完（不是被停、不是到上限、没有失败项）——
+             # 自动关机只认这个标志
+             'complete': False}
 
     reader = ScreenReader(cfg['browser_keyword'])
     if not reader.connect():
@@ -3813,6 +3822,11 @@ def run_mastery_loop(cfg, should_stop=None, log=print, limit=None):
             else:
                 log('🎉 全部满分，收工')
             all_green = True
+            # 只有走到这里才算"真的做完了"：没有被停、没到次数上限、
+            # 核对过的绿色全部达标。打不开的方框（免考之类）不算失败 ——
+            # 我们确实做不了它，留着记录但依然算收工。
+            stats['complete'] = True
+            stats['give_up'] = len(give_up)
             break
 
         if pass_no >= max_passes:
@@ -3831,6 +3845,73 @@ def run_mastery_loop(cfg, should_stop=None, log=print, limit=None):
     if stats['stopped']:
         log('      被手动停止')
     return stats
+
+
+# ══════════════════════════════════════════════════════════════════
+#  完成后自动关机
+# ══════════════════════════════════════════════════════════════════
+# 设计上只有一条铁律：**只认"真的做完了"**。
+# 被终止、出错、额度用完、到次数上限、碰到验证码 —— 一律不关。
+# 并且给足反悔时间，窗口里明确告诉用户怎么取消。
+SHUTDOWN_COUNTDOWN = 60      # 默认延后 60 秒，够看到提示并反悔
+
+
+def shutdown_blocker(stats):
+    """
+    该不该关机？返回 (yes, 原因)。
+
+    把判断集中在一个地方，方便测试，也方便以后加条件。
+    """
+    if not isinstance(stats, dict):
+        return False, '没有任务结果'
+    if not stats.get('complete'):
+        return False, '任务没有真正做完'
+    if stats.get('stopped'):
+        return False, '任务被手动停止'
+    if stats.get('dry_run'):
+        return False, '干跑不关机'
+    return True, '全部完成'
+
+
+def schedule_shutdown(log=print, delay=None):
+    """
+    安排关机。返回 True 表示已下达关机命令。
+
+    用系统自带的 shutdown.exe，不是直接调 API —— 这样用户还能用
+    `shutdown /a` 取消，也能在系统托盘看到倒计时提示。
+    """
+    secs = int(delay if delay is not None else SHUTDOWN_COUNTDOWN)
+    secs = max(0, secs)
+    try:
+        cmd = ['shutdown', '/s', '/t', str(secs),
+               '/c', f'智慧树助手：任务已完成，{secs} 秒后关机。要取消就运行 shutdown /a']
+        # 某些系统策略会禁止关机，失败要能报出来，不能假装成功
+        p = subprocess.run(cmd, capture_output=True, timeout=15)
+        if p.returncode == 0:
+            log(f'⏻ 任务完成，{secs} 秒后自动关机')
+            log(f'   要取消：运行 shutdown /a（或点开始菜单 → 电源）')
+            return True
+        err = (p.stderr or b'').decode('gbk', 'replace').strip()[:120]
+        log(f'⚠ 自动关机命令被系统拒绝：{err or "权限不足"}')
+        return False
+    except FileNotFoundError:
+        log('⚠ 找不到 shutdown 命令，跳过自动关机')
+        return False
+    except Exception as e:
+        log(f'⚠ 自动关机失败：{type(e).__name__}: {e}')
+        return False
+
+
+def cancel_shutdown(log=print):
+    """取消已经安排的关机。"""
+    try:
+        p = subprocess.run(['shutdown', '/a'], capture_output=True, timeout=10)
+        if p.returncode == 0:
+            log('✔ 已取消自动关机')
+            return True
+    except Exception:
+        pass
+    return False
 
 
 # ══════════════════════════════════════════════════════════════════

@@ -155,6 +155,7 @@ class Console:
                 'done': self._mastery_done_count(),
             },
             'samples': int((self.cfg.get('ai') or {}).get('samples') or 1),
+            'auto_shutdown': bool(self.cfg.get('auto_shutdown')),
             'quota': (self._quota_view()
                       if (self.cfg.get('ai') or {}).get('mode') == 'author' else None),
             'setup': {
@@ -317,7 +318,7 @@ class Console:
 
         raw['mode'] = mode
 
-        for key in ('auto_submit', 'skip_done'):
+        for key in ('auto_submit', 'skip_done', 'auto_shutdown'):
             if key in payload and not isinstance(payload[key], bool):
                 return False, f'{key} 必须是布尔值'
         for key, low, high in (('limit', 0, None), ('target_pct', 50, 100),
@@ -348,6 +349,11 @@ class Console:
                 raw.setdefault('ai', {})['samples'] = max(1, min(5, int(payload['samples'])))
             except Exception:
                 pass
+
+        # 完成后自动关机（顶层开关，掌握度/章节共用）
+        if 'auto_shutdown' in payload:
+            raw['auto_shutdown'] = bool(payload['auto_shutdown'])
+            self.log('⏻ 完成后自动关机：' + ('开' if raw['auto_shutdown'] else '关'))
 
         try:
             core.save_config(self.cfg_path, raw)
@@ -411,6 +417,10 @@ class Console:
 
         ok = True
         restore_top = None
+        # result 必须先初始化：fn() 抛异常时它永远不会被赋值，
+        # 而 finally 里要用它判断"做完了没有"——不初始化就是
+        # UnboundLocalError，把原本的错误盖掉。
+        result = None
         try:
             if (getattr(fn, '__name__', '') == '_job_run' and self.cfg.get('mode') == 'chapters'
                     and self.topmost and Handler.top_setter is not None):
@@ -464,6 +474,41 @@ class Console:
                         self.log(f'💰 额度剩余 {q["left"]} / {q.get("total")} 次')
             except Exception:
                 pass
+
+            # ── 完成后自动关机 ──
+            # 硬条件：ok（没抛异常）+ 任务自己报告 complete。
+            # 用户点了「终止」、碰到验证码、额度用完、到次数上限都不会走到这里。
+            self._maybe_shutdown(result if isinstance(result, dict) else None, ok)
+
+    def _maybe_shutdown(self, stats, ok):
+        """
+        任务真正做完后自动关机。
+
+        安全边界（任何一条不满足就绝不关）：
+          · 配置里 auto_shutdown 开着
+          · 本次任务没抛异常
+          · 任务自己报告 complete=True（被停/出错/验证码/额度用完都不算）
+          · 不是干跑
+        下达命令后还有 60 秒可以 `shutdown /a` 反悔，界面里会说清楚。
+        """
+        if not self.cfg.get('auto_shutdown'):
+            return False
+        if not ok:
+            self.log('ℹ 自动关机已跳过：本次任务出错')
+            return False
+        if self.cfg.get('dry_run'):
+            self.log('ℹ 自动关机已跳过：干跑不关机')
+            return False
+        if (self.cfg.get('mode') or 'exam') == 'exam':
+            self.log('ℹ 自动关机已跳过：常规考试模式判断不了"真的考完了"，'
+                     '只有掌握度 / 章节模式会关机')
+            return False
+        yes, why = core.shutdown_blocker(stats or {})
+        if not yes:
+            self.log(f'ℹ 自动关机已跳过：{why}')
+            return False
+        delay = int(self.cfg.get('auto_shutdown_delay', 60) or 0)
+        return core.schedule_shutdown(self.log, delay=delay)
 
     def _refresh_window(self):
         try:
