@@ -873,6 +873,27 @@ OPEN_TILE_BTN_RE = re.compile(
     r'|去练习|开始练习|去做题|开始做题|去学习|开始学习)\s*$')
 # 兜底：短、且带这些词的，也当开方框按钮（防文案再变）
 OPEN_TILE_BTN_FUZZY_RE = re.compile(r'(掌握度|练习|做题|答题|测试|学习)')
+# 但页面上的图例/统计也带"掌握度"，绝不能被当成按钮点下去：
+#   「掌握度热力图」「平均掌握度」「知识点总数」
+_TILE_BTN_NOT_RE = re.compile(r'(热力图|总数|平均|图例|比例)')
+
+
+def looks_like_open_btn(text, width, fuzzy_limit=360):
+    """这段文字像不像"打开方框"的按钮。
+
+    精确文案优先；认不出再看模糊条件（短 + 带关键词 + 不是图例）。
+    """
+    t = (text or '').strip()
+    if not t or width <= 10:
+        return False
+    if OPEN_TILE_BTN_RE.match(t):
+        return True
+    if len(t) > 8:
+        return False
+    if _TILE_BTN_NOT_RE.search(t):
+        return False
+    return bool(OPEN_TILE_BTN_FUZZY_RE.search(t))
+
 
 # 小测答完后用来退出的按钮（实测这页没有，得靠 Alt+←）
 EXIT_BTN_RE = re.compile(r'^\s*(返回|返回列表|退出|关闭|完成|我知道了|结束)\s*$')
@@ -2681,18 +2702,16 @@ def open_mastery_tile(reader, clicker, tile, cfg, should_stop=None, log=print):
 
     def _find_open_btn(tile):
         items = _read_all()
+        near = _near(items, tile)
         # 1) 精确文案，取最近的那个
-        exact = [it for it in _near(items, tile)
-                 if OPEN_TILE_BTN_RE.match(it['text'].strip()) and it['w'] > 10]
-        if exact:
-            return exact[0]
-        # 2) 文案变了：短 + 带关键词 + 够宽，同样取最近的
-        fuzzy = [it for it in _near(items, tile, limit=360)
-                 if (len(it['text'].strip()) <= 12 and it['w'] > 10
-                     and OPEN_TILE_BTN_FUZZY_RE.search(it['text']))]
-        if fuzzy:
-            log(f'    · 按模糊匹配认到按钮「{fuzzy[0]["text"].strip()}」')
-            return fuzzy[0]
+        for it in near:
+            if OPEN_TILE_BTN_RE.match(it['text'].strip()) and it['w'] > 10:
+                return it
+        # 2) 文案变了：走统一判断（短 + 带关键词 + 不是图例），同样取最近的
+        for it in near:
+            if looks_like_open_btn(it['text'], it['w']):
+                log(f'    · 按模糊匹配认到按钮「{it["text"].strip()}」')
+                return it
         return None
 
     def _dump_nearby(tile):
@@ -2713,11 +2732,15 @@ def open_mastery_tile(reader, clicker, tile, cfg, should_stop=None, log=print):
     for attempt in range(4):
         if attempt:
             log(f'    · 还没出开方框的按钮，重试第 {attempt} 次')
-            # 万一被误点出详情浮层，先 Esc 关掉
-            try:
-                pyautogui.press('esc')
-            except Exception:
-                pass
+            # 以前这里盲按 Esc，想关掉误开的详情浮层。但页面自己可能把 Esc
+            # 绑成了「返回上一页」—— 实测会把脚本带回上一个界面，看起来
+            # 就是"它自己返回了"。改成先判断还在不在方框列表：
+            #   · 还在列表 → 什么都不用做，重悬一次就行
+            #   · 不在列表 → 正规地退回来（点返回按钮 / Alt+←）
+            if not looks_like_mastery(reader.read()):
+                log('      · 已经不在方框列表了，先正常退回来')
+                if not exit_mastery_exam(reader, clicker, cfg, stop, log):
+                    return False
             time.sleep(0.3)
             fresh = locate_tile_now(reader, tile['name'])
             if fresh:
@@ -2754,7 +2777,7 @@ def open_mastery_tile(reader, clicker, tile, cfg, should_stop=None, log=print):
     _hover_tile(clicker, fresh)
     if not sleep_interruptible(0.6, stop):
         return False
-    btn2 = _find_open_btn() or btn
+    btn2 = _find_open_btn(fresh) or btn
     if not click_item(reader, clicker, btn2, log):
         return False
     if not sleep_interruptible(m.get('wait_open', 2.2), stop):

@@ -56,18 +56,24 @@ ok(1920 - (x + w) == 40, f'右边留 40px 边距，实际 {1920 - (x + w)}')
 d._work_area = real_wa
 
 # ------------------------------------------------------------ 单实例互斥体
-first = d.acquire_single_instance()
-ok(first is True, '第一次获取单实例：成功')
+_hold = d.acquire_single_instance()
+if not _hold:
+    # 已经有真程序在跑（或上次测试的进程没退干净），互斥体被占着。
+    # 这不是产品 bug —— 说清楚原因，跳过相关断言，别报红误导。
+    print('  [SKIP] 单实例断言跳过：已经有智慧树助手在运行')
+    print('         先关掉它（或结束残留的 pythonw.exe）再跑本测试')
+else:
+    ok(True, '第一次获取单实例：成功')
+    again = d.acquire_single_instance()
+    ok(again is False, '同一进程再获取：判定为已在运行')
 
-again = d.acquire_single_instance()
-ok(again is False, '同一进程再获取：判定为已在运行')
-
-# 换一个进程去抢，必须也判定"已在运行"
-code = ('import sys;sys.path.insert(0,%r);import zhs_desktop as d;'
-        'print(d.acquire_single_instance())' % HERE)
-p = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True,
-                   encoding='utf-8', errors='replace')
-ok(p.stdout.strip() == 'False', f'另一个进程获取：判定为已在运行（输出 {p.stdout.strip()!r}）')
+    # 换一个进程去抢，必须也判定"已在运行"
+    code = ('import sys;sys.path.insert(0,%r);import zhs_desktop as d;'
+            'print(d.acquire_single_instance())' % HERE)
+    p = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True,
+                       encoding='utf-8', errors='replace')
+    ok(p.stdout.strip() == 'False',
+       f'另一个进程获取：判定为已在运行（输出 {p.stdout.strip()!r}）')
 
 # ------------------------------------------------------------ 窗口枚举
 ok(isinstance(d._enum_windows('绝不存在的标题前缀-xyz'), list),

@@ -910,6 +910,88 @@ eq('判断题「错」映射到 A 顺序颠倒时也对',
        {'type': 'judge', 'options': [{'letter': 'A', 'label': '错'},
                                      {'letter': 'B', 'label': '对'}]}, '错')], ['A'])
 
+print('\n[36] open_mastery_tile 全流程（防参数漏改 / 防盲按 Esc）')
+
+
+def _mk_tile(name, x, y, w=126, h=126):
+    return {'name': name, 'chapter': '第一章', 'x': x, 'y': y, 'w': w, 'h': h,
+            'cx': x + w // 2, 'cy': y + h // 2, 'text': name}
+
+
+class _FakeReader:
+    """始终只给方框列表，永远不出现按钮 —— 逼它走满 4 次重试。"""
+
+    def __init__(self, items):
+        self._items = items
+        self.doc = None
+        self.win = None
+
+    def read(self):
+        return list(self._items)
+
+    def read_window(self):
+        return list(self._items)
+
+    def read_lists(self):
+        return []
+
+    def activate(self):
+        return True
+
+
+class _FakeClicker:
+    def hover(self, x, y):
+        pass
+
+    def click(self, *a, **k):
+        pass
+
+
+# 方框列表页：两条提示文字让它被认成掌握度页
+_page_items = [
+    {'text': '知识点总数 114', 'x': 10, 'y': 10, 'w': 200, 'h': 20, 'cx': 110, 'cy': 20},
+    {'text': '掌握度热力图', 'x': 10, 'y': 40, 'w': 200, 'h': 20, 'cx': 110, 'cy': 50},
+]
+eq('这页被认成掌握度页', Z.looks_like_mastery(_page_items), True)
+
+_saved_sleep = Z.sleep_interruptible
+_saved_move = Z.pyautogui.moveTo
+Z.sleep_interruptible = lambda *a, **k: True          # 别真的等
+Z.pyautogui.moveTo = lambda *a, **k: None             # 别真的动鼠标
+try:
+    _rd = _FakeReader(_page_items)
+    _ck = _FakeClicker()
+    _cfg2 = {'mastery': {}, 'browser_keyword': 'edge'}
+    _logs = []
+    _ok = Z.open_mastery_tile(_rd, _ck, _mk_tile('国家安全教育', 800, 300),
+                              _cfg2, lambda: False, _logs.append)
+    eq('找不到按钮时返回 False，不抛异常', _ok, False)
+    eq('日志里有失败说明', any('找不到' in l for l in _logs), True)
+    eq('日志打出了附近实际内容',
+       any('附近实际有' in l or '一个可见文字都没有' in l for l in _logs), True)
+finally:
+    Z.sleep_interruptible = _saved_sleep
+    Z.pyautogui.moveTo = _saved_move
+
+# 关键回归：失败路径上绝不能按 Esc（页面会自己绑成"返回上一页"）
+_src = open(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)),
+                          'zhs_standalone.py'), encoding='utf-8').read()
+_i = _src.index('def open_mastery_tile')
+_j = _src.index('def _in_quiz')
+_body = _src[_i:_j]
+eq('open_mastery_tile 里不再盲按 Esc', "press('esc')" not in _body, True)
+eq('不在列表时会先正规退回', 'exit_mastery_exam' in _body, True)
+
+# 统一的"像不像开方框按钮"判断：图例/统计不能误判成按钮
+for _t, _w, _want in (
+    ('提升掌握度', 120, True), ('去提升', 100, True), ('去练习', 100, True),
+    ('开始练习', 100, True), ('去学习', 100, True), ('去做题', 90, True),
+    ('掌握度热力图', 200, False), ('平均掌握度', 150, False),
+    ('知识点总数 114', 200, False), ('提交', 80, False), ('返回', 80, False),
+    ('去练习', 5, False),
+):
+    eq(f'按钮判断 {_t!r} w={_w}', Z.looks_like_open_btn(_t, _w), _want)
+
 print('\n' + '=' * 52)
 print(f'通过 {PASS} / 失败 {FAIL} / 共 {PASS + FAIL}')
 print('=' * 52)
