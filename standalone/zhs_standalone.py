@@ -3706,10 +3706,10 @@ def run_mastery_loop(cfg, should_stop=None, log=print, limit=None):
                     stats['failed'] += 1
                     give_up.add(me['name'])
                     log(f'    ✗ 打不开（{BAND_LABEL.get(now, now)}），不再试它')
-                    try:
-                        pyautogui.press('esc')
-                    except Exception:
-                        pass
+                    # 这里以前也按了一下 Esc。但紧接着就会判断"不在列表就
+                    # 退回来"，而智慧树把 Esc 绑成了路由回退 —— 于是 Esc 退一页、
+                    # exit_mastery_exam 再退一页，连退两页，看起来像"自己返回了
+                    # 上一个界面"。Esc 去掉，只保留下面这一个判断。
                     sleep_interruptible(0.4, stop)
                     if not looks_like_mastery(reader.read()):
                         log('    · 页面不在方框列表，先退回来再继续')

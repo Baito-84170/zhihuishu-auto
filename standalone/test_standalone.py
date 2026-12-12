@@ -981,6 +981,9 @@ _j = _src.index('def _in_quiz')
 _body = _src[_i:_j]
 eq('open_mastery_tile 里不再盲按 Esc', "press('esc')" not in _body, True)
 eq('不在列表时会先正规退回', 'exit_mastery_exam' in _body, True)
+# 整个文件都不该有盲按 Esc —— 智慧树把 Esc 绑成了路由回退，
+# 按一次就等于让页面自己退一页，和"退回来"的逻辑叠加会连退两页。
+eq('全文件已无盲按 Esc', "press('esc')" not in _src, True)
 
 # 统一的"像不像开方框按钮"判断：图例/统计不能误判成按钮
 for _t, _w, _want in (
