@@ -630,7 +630,9 @@ eq('优先级：粉最差，灰在橙之后',
 eq('绿色排最后（永远最后才被考虑）',
    Z.BAND_RANK['green'] > Z.BAND_RANK['other'], True)
 eq('redo_till_green 默认开', Z.DEFAULT_CONFIG['mastery']['redo_till_green'], True)
-eq('默认只跑一遍（靠当场重做补满分）', Z.DEFAULT_CONFIG['mastery']['max_passes'], 1)
+# 这条以前断言 == 1，正是"到 max_passes 上限没做完"的根源：
+# redo_till_green 想要多遍，max_passes=1 却不给第二遍。现在默认 3。
+eq('默认给足几遍（不再卡在 1 遍）', Z.DEFAULT_CONFIG['mastery']['max_passes'], 3)
 eq('单点当场重做默认 3 次', Z.DEFAULT_CONFIG['mastery']['max_attempts'], 3)
 eq('默认按页面顺序（visual）', Z.DEFAULT_CONFIG['mastery']['priority'], 'order')
 eq('skip_green 默认开', Z.DEFAULT_CONFIG['mastery']['skip_green'], True)
@@ -994,6 +996,20 @@ for _t, _w, _want in (
     ('去练习', 5, False),
 ):
     eq(f'按钮判断 {_t!r} w={_w}', Z.looks_like_open_btn(_t, _w), _want)
+
+print('\n[37] max_passes 解析（"到上限没做完"的根因）')
+# 以前默认 1 遍，且 `int(v or 3)` 让 0 变成 3 —— "不限"没法表达，
+# 结果就是"一遍补不满分的方框永远留着，日志说'到 max_passes 上限'"。
+eq('缺省 → 3 遍', Z.resolve_max_passes(None), (3, False))
+eq('0 → 不限（安全上限 10）', Z.resolve_max_passes(0), (10, True))
+eq('负数 → 不限', Z.resolve_max_passes(-1), (10, True))
+eq('1 → 就是 1 遍', Z.resolve_max_passes(1), (1, False))
+eq('5 → 就是 5 遍', Z.resolve_max_passes(5), (5, False))
+eq('字符串 "4" 能认', Z.resolve_max_passes('4'), (4, False))
+eq('乱填回退到 3', Z.resolve_max_passes('abc'), (3, False))
+eq('默认值不能是 1（和 redo_till_green 矛盾）',
+   Z.DEFAULT_CONFIG['mastery']['max_passes'] >= 3, True)
+eq('redo_till_green 默认开着', Z.DEFAULT_CONFIG['mastery']['redo_till_green'], True)
 
 print('\n' + '=' * 52)
 print(f'通过 {PASS} / 失败 {FAIL} / 共 {PASS + FAIL}')

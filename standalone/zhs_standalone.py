@@ -143,11 +143,14 @@ DEFAULT_CONFIG = {
         # "全对"的分数线。颜色只分到档（绿=80~100），
         # 真正算数的只有悬浮框里的百分比，所以这条决定什么算完成。
         "target_pct": 100,
-        # 同一个知识点最多**当场**重做几次（交完卷读到不满分就立刻再来一次）。
+        # 单个方框最多**当场**重做几次（交完卷读到不满分就立刻再来一次）。
         # 这是"一趟跑完"的关键：不靠反复重跑，而是一个点内补到满分。
         "max_attempts": 3,
-        # 最多做几遍，防死循环。通常用不到 —— 当场重做已经把问题解决了
-        "max_passes": 1,
+        # 整页最多做几遍。配合 redo_till_green：一遍做完核对绿色，
+        # 还有不满分的就再来一遍。**0 或负数 = 一直做到全绿**（内部安全上限 10 遍）。
+        # 以前这里是 1 —— 那些"一遍补不满分"的方框就永远留着了，
+        # 用户看到的是"到 max_passes 上限，没做完"。
+        "max_passes": 3,
         # 排序：order=按页面上看到的顺序（一行行往下）；worst=先补最差的
         "priority": "order",
         "state_file": "mastery_state.json",
@@ -3469,6 +3472,31 @@ def _band_summary(bands):
     return ' · '.join(parts) if parts else '（读不到颜色）'
 
 
+PASS_SAFETY_LIMIT = 10      # "不限遍数"时的内部上限，纯粹防死循环
+
+
+def resolve_max_passes(value, default=3):
+    """
+    把 mastery.max_passes 的配置值解释成 (实际遍数, 是否"不限")。
+
+    约定：
+      · 缺省 / None / 非法值 → 默认遍数（3）
+      · 0 或负数            → 一直做到全绿，内部封顶 PASS_SAFETY_LIMIT 遍
+      · 正整数              → 就是它
+    以前是 `int(value or 3)`，填 0 会被 or 悄悄改成 3，"不限"根本没法表达。
+    """
+    if value is None:
+        raw = int(default)
+    else:
+        try:
+            raw = int(value)
+        except (TypeError, ValueError):
+            raw = int(default)
+    if raw <= 0:
+        return PASS_SAFETY_LIMIT, True
+    return raw, False
+
+
 def run_mastery_loop(cfg, should_stop=None, log=print, limit=None):
     """
     知识点掌握度主循环：方框 → 小测 → 提交 → 退回 → 下一个。
@@ -3538,7 +3566,10 @@ def run_mastery_loop(cfg, should_stop=None, log=print, limit=None):
     skip_done = bool(m.get('skip_done', True))
     redo_till_green = bool(m.get('redo_till_green', True))
     priority = (m.get('priority') or 'worst').lower()
-    max_passes = max(1, int(m.get('max_passes', 3) or 3))
+    # max_passes：0 或负数 = "一直做到全绿"，内部给一个安全上限防死循环。
+    # 缺省/None = 默认 3 遍。
+    # 以前写的是 `int(... or 3)`，填 0 会被 `or` 悄悄改成 3，等于没法表达"不限"。
+    max_passes, passes_unlimited = resolve_max_passes(m.get('max_passes', 3))
     target_pct = int(m.get('target_pct', 100) or 100)
     # 同一个知识点最多当场重做几次。够把"差一题"补上，又不至于死磕。
     max_attempts = max(1, int(m.get('max_attempts', 3) or 3))
@@ -3853,7 +3884,21 @@ def run_mastery_loop(cfg, should_stop=None, log=print, limit=None):
             break
 
         if pass_no >= max_passes:
-            log(f'已经做了 {pass_no} 遍；到 max_passes 上限，还有不满分的也先停')
+            if passes_unlimited:
+                log(f'已经做了 {pass_no} 遍（内部安全上限 {max_passes}），还没全绿，先停')
+            else:
+                log(f'已经做了 {pass_no} 遍；到 max_passes={max_passes} 上限，先停')
+            # 说清楚"还剩什么" —— 只说"到上限了"用户不知道该怎么办
+            if bad:
+                log(f'   还有 {len(bad)} 个方框没到 {target_pct}%：')
+                for n, p in bad[:8]:
+                    log(f'      · {n[:24]} {p}%')
+                if len(bad) > 8:
+                    log(f'      … 其余 {len(bad) - 8} 个略')
+                log('   想让它继续做完：把 config.json 里 mastery.max_passes 调大')
+                log('   （填 0 = 一直做到全绿），或调大 mastery.max_attempts')
+                log('   （同一个方框当场重做的次数）。也可以再点一次「开始」，')
+                log('   已满分的方框会自动跳过，只补剩下的。')
             break
 
     stats['bank'] = solver.stats['bank']
@@ -3867,6 +3912,16 @@ def run_mastery_loop(cfg, should_stop=None, log=print, limit=None):
         log(f'      核对绿色 {stats["greens_checked"]} 次，其中不满分 {stats["greens_bad"]} 个')
     if stats['stopped']:
         log('      被手动停止')
+    # 最后一句话给个明确结论，别让人自己从一堆数字里猜到底做完没有
+    if stats['complete']:
+        log('✅ 这一趟做完了')
+    elif stats['stopped']:
+        log('⏹ 提前停止，没做完')
+    elif stats['greens_bad']:
+        log(f'⚠ 没做完：还有 {stats["greens_bad"]} 个方框没到 {target_pct}%'
+            f'（再点一次「开始」会只补这些）')
+    else:
+        log('⚠ 没做完：再点一次「开始」继续（已满分的会自动跳过）')
     return stats
 
 
