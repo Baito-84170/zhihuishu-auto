@@ -1496,6 +1496,96 @@ class Solver:
             self.log(f'⚠ 题库保存失败: {e}')
             return False
 
+    def audit_bank(self, verbose=True):
+        """
+        题库自检：直接读**原始 JSON** 逐条检查，不看已归一化的 self.bank。
+
+        为什么必须读原始文件：加载时 `{norm(k): v}` 会把空白键、非字符串键
+        悄悄吞掉或合并，等到 self.bank 里已经看不出问题了。
+
+        检查项：
+          · 键为空 / 太短（<6 字）—— 大概率是某段说明文字被当成题干
+          · 值不是字符串 / 格式不对 —— 脏数据
+          · 字母超出 A-H
+        返回 (总条数, [(键, 值, 原因), ...])
+        """
+        path = resolve_side_file(self.cfg.get('bank_path'), 'bank.json')
+        raw = {}
+        try:
+            if path and os.path.exists(path):
+                with open(path, 'r', encoding='utf-8') as f:
+                    raw = json.load(f)
+        except Exception as e:
+            self.log(f'⚠ 读不了题库: {e}')
+            return 0, []
+        if not isinstance(raw, dict):
+            self.log(f'⚠ 题库顶层不是对象（是 {type(raw).__name__}）')
+            return 0, []
+
+        bad = []
+        for k, v in raw.items():
+            reason = ''
+            nk = norm(str(k)) if k is not None else ''
+            if not nk:
+                reason = '键归一化后为空'
+            elif len(nk) < 6:
+                reason = f'键太短（归一化后 {len(nk)} 字）'
+            elif not isinstance(v, str):
+                reason = f'值不是字符串（{type(v).__name__}）'
+            elif v not in ('对', '错') and not re.fullmatch(r'[A-H]{1,8}', v):
+                reason = f'值格式不对（{v!r}）'
+            if reason:
+                bad.append((str(k), v, reason))
+
+        if verbose:
+            self.log(f'题库共 {len(raw)} 条，可疑 {len(bad)} 条')
+            for k, v, why in bad[:20]:
+                self.log(f'  · {k[:28]!r} = {v!r}  ← {why}')
+            if len(bad) > 20:
+                self.log(f'  … 其余 {len(bad) - 20} 条略')
+            self.log(f'文件：{path}')
+        return len(raw), bad
+
+    def drop_bad_entries(self, dry=False):
+        """把自检发现的可疑条目从原始题库里删掉并存盘。返回删掉的条数。"""
+        _total, bad = self.audit_bank(verbose=False)
+        if dry or not bad:
+            return 0
+        path = resolve_side_file(self.cfg.get('bank_path'), 'bank.json')
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                raw = json.load(f)
+        except Exception as e:
+            self.log(f'⚠ 读不了题库: {e}')
+            return 0
+        if not isinstance(raw, dict):
+            return 0
+        # 删之前先备份，用户后悔了还能捞回来
+        try:
+            import shutil
+            shutil.copy2(path, path + '.bak')
+            self.log(f'已备份到 {os.path.basename(path)}.bak')
+        except Exception as e:
+            self.log(f'⚠ 备份失败（继续删）: {e}')
+
+        bad_keys = {k for k, _v, _w in bad}
+        removed = 0
+        for k in list(raw.keys()):
+            if k in bad_keys:
+                raw.pop(k)
+                removed += 1
+        try:
+            tmp = path + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(raw, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except Exception as e:
+            self.log(f'⚠ 保存失败: {e}')
+            return 0
+        # 内存里那份也同步一下
+        self.bank = {norm(k): v for k, v in raw.items()}
+        return removed
+
     def solve(self, q):
         k = q['key']
         cache_key = (k, q['type'], tuple((o['letter'], norm(o['label'])) for o in q['options']))
@@ -3302,7 +3392,8 @@ _DUMP_COUNT = {'n': 0}
 #     不同导致的系统性答反（我们踩过这个坑）
 #   · 它只保存一份；我们按"题干 → 答案"合并进 bank.json，保留已有条目
 ANSWER_GRAB_RE = re.compile(
-    r'(?:正确答案|参考答案|正确选项)\s*[:：]?\s*([A-Ha-h]{1,8}(?:\s*[,，、/]\s*[A-Ha-h])*)')
+    r'(?:正确答案|参考答案|正确选项)\s*(?:是|为|[:：])\s*'
+    r'([A-Ha-h]{1,8}(?:\s*[,，、/]\s*[A-Ha-h])*)')
 # 有些页面的判断题不写字母，直接写「正确答案：对 / 错 / √ / ×」
 ANSWER_JUDGE_RE = re.compile(
     r'(?:正确答案|参考答案|正确选项)\s*[:：]?\s*(对|错|正确|错误|√|×|✓|✗|是|否)\s*$')
@@ -3312,41 +3403,60 @@ TYPE_HINT_RE = re.compile(r'(单选题|多选题|判断题|不定项)')
 
 def parse_answer_lines(lines):
     """
-    从一页文字里捞出 (题干, 答案字母) 对。
+    从一页文字里捞出 (题干, 答案) 对。
 
-    页面结构各不相同，这里只做"够用"的启发式：
-      · 遇到「正确答案：X」就把它挂到**最近一个像题干的文本**上
-      · 一段文字长度在 6~200 之间、不是选项行、不是答案行，就当题干
+    这里最容易出错的是**配对错位**：页面上"正确答案"可能出现在题干之前，
+    也可能某题题干没被识别出来。以前的写法是"记住最近一个像题干的文本"，
+    扫完不重置 —— 于是一道只有答案没题干的题，会把答案盖到**上一题**头上，
+    整组答案错位一格，题库里全是错的，下一遍一个都命中不了。
+
+    现在的约束：
+      · 一条题干只接受一次答案（已经配上的不再被后续答案覆盖）
+      · 答案挂到最近一个"还没配对"的题干上
+      · 同一题干出现多个不同答案时，保留第一个（同页里第一个通常是本页顺序）
     返回 [(stem, 'B'), ...]，已去重。
     """
     out = []
+    used = set()          # 已经配好答案的题干（norm 后）
+    seen_pairs = set()
     cur_stem = None
-    seen = set()
+
+    def _attach(answer):
+        """把答案挂到当前题干上；挂过就丢弃。"""
+        nonlocal cur_stem
+        if not cur_stem:
+            return
+        k = norm(cur_stem)
+        if not k or k in used:
+            return          # 这条题干已经有答案了，别覆盖
+        used.add(k)
+        pair = (k, answer)
+        if pair in seen_pairs:
+            return
+        seen_pairs.add(pair)
+        out.append((cur_stem, answer))
+
     for raw in lines or []:
         t = (raw or '').strip()
         if not t or len(t) > 300:
             continue
+
         m = ANSWER_GRAB_RE.search(t)
         if m:
             letters = re.sub(r'[^A-Ha-h]', '', m.group(1)).upper()
-            if letters and cur_stem:
-                key = (norm(cur_stem), letters)
-                if key not in seen:
-                    seen.add(key)
-                    out.append((cur_stem, letters))
+            if letters:
+                _attach(letters)
             continue
+
         mj = ANSWER_JUDGE_RE.search(t)
         if mj:
             # 判断题文字答案：直接存「对」/「错」。
             # Solver.solve → targets_for 会把语义答案按**选项文本**去匹配，
             # 不受 A/B 顺序随机的影响（这正是我们踩过的坑）。
             word = '对' if mj.group(1) in ('对', '正确', '√', '✓', '是') else '错'
-            if cur_stem:
-                key = (norm(cur_stem), word)
-                if key not in seen:
-                    seen.add(key)
-                    out.append((cur_stem, word))
+            _attach(word)
             continue
+
         # 选项行（A. xxx / A、xxx）不算题干
         if re.match(r'^\s*[A-Ha-h]\s*[.、．)）]', t):
             continue
@@ -4007,6 +4117,10 @@ def main():
                     help='打印每个方框的绿度，用来校准 绿/灰 阈值')
     ap.add_argument('--yes', action='store_true',
                     help='跳过开跑前的确认提示')
+    ap.add_argument('--check-bank', action='store_true',
+                    help='只检查题库（bank.json）有没有坏数据，不开浏览器')
+    ap.add_argument('--fix-bank', action='store_true',
+                    help='检查题库并删掉可疑条目（会覆盖 bank.json）')
     args = ap.parse_args()
 
     cfg = load_config(args.config)
@@ -4021,6 +4135,20 @@ def main():
 
     if args.probe:
         probe_mode(cfg)
+        return
+
+    # 题库自检：不开浏览器、不动鼠标，只读 bank.json
+    if args.check_bank or args.fix_bank:
+        solver = Solver(cfg, log=print)
+        total, bad = solver.audit_bank(verbose=True)
+        if args.fix_bank:
+            n = solver.drop_bad_entries()
+            print(f'\n已删除 {n} 条可疑记录，剩下 {len(solver.bank)} 条')
+            print(f'文件：{resolve_side_file(cfg.get("bank_path"), "bank.json")}')
+        else:
+            print(f'\n共 {total} 条，可疑 {len(bad)} 条')
+            if bad:
+                print('加 --fix-bank 可以自动删掉它们（会先备份成 bank.json.bak）')
         return
 
     # Ctrl+C 走"优雅收手"：把 stop 标志置起来，当前这一步做完就停，

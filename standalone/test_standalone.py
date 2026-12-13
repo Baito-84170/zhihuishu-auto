@@ -1011,6 +1011,63 @@ eq('默认值不能是 1（和 redo_till_green 矛盾）',
    Z.DEFAULT_CONFIG['mastery']['max_passes'] >= 3, True)
 eq('redo_till_green 默认开着', Z.DEFAULT_CONFIG['mastery']['redo_till_green'], True)
 
+print('\n[38] 收录答案不能错位（"一个都命中不了"的根因）')
+# 以前"记住最近一个题干、扫完不重置"，一道只有答案没题干的题会把答案
+# 盖到上一题头上，整组错位一格 —— 题库里全是错的，下一遍全不中。
+_mis = Z.parse_answer_lines([
+    '题干甲甲甲甲甲甲甲', 'A. 一', 'B. 二', '正确答案：A',
+    '正确答案：B',                      # 多出来的答案，不能覆盖上一题
+])
+eq('多出来的答案不覆盖已配对的题干', _mis, [('题干甲甲甲甲甲甲甲', 'A')])
+
+_two = Z.parse_answer_lines([
+    '题干甲甲甲甲甲甲甲', 'A. 一', 'B. 二', '正确答案：A',
+    '题干乙乙乙乙乙乙乙', 'A. 三', 'B. 四', '正确答案：B',
+])
+eq('正常两题各自配对', _two,
+   [('题干甲甲甲甲甲甲甲', 'A'), ('题干乙乙乙乙乙乙乙', 'B')])
+
+# 答案在题干之前 → 宁可漏收，也不能收错
+eq('答案在题干之前时不猜',
+   Z.parse_answer_lines(['正确答案：A', '题干丙丙丙丙丙丙丙', 'A. 一', 'B. 二']), [])
+
+# 「正确答案是B / 为 AC」也要认
+eq('正确答案是B', bool(Z.ANSWER_GRAB_RE.search('正确答案是B')), True)
+eq('正确答案为 AC', bool(Z.ANSWER_GRAB_RE.search('正确答案为 AC')), True)
+eq('你的答案不算', bool(Z.ANSWER_GRAB_RE.search('你的答案：A')), False)
+eq('正确率统计不算', bool(Z.ANSWER_GRAB_RE.search('正确答案率 80%')), False)
+
+print('\n[39] 题库自检（发现坏数据）')
+_bd = _tempfile.mkdtemp()
+_bp = _os.path.join(_bd, 'bank.json')
+_json.dump({
+    '正常题干六个字以上': 'B',
+    '另一道正常题干题目': '对',
+    '短': 'A',
+    '值格式坏掉的题干': 'X',
+    '值不是字符串的题': 3,
+}, _os.fdopen(_os.open(_bp, _os.O_WRONLY | _os.O_CREAT | _os.O_TRUNC,
+                       0o644), 'w', encoding='utf-8'), ensure_ascii=False)
+
+_bcfg = {'bank_path': _bp, 'ai': {'enabled': False}}
+_bs = Z.Solver(_bcfg, log=lambda *a: None)
+_total, _bad = _bs.audit_bank(verbose=False)
+eq('总条数 5', _total, 5)
+eq('可疑 3 条', len(_bad), 3)
+_badkeys = {k for k, _v, _w in _bad}
+eq('短键被抓', '短' in _badkeys, True)
+eq('坏值被抓', '值格式坏掉的题干' in _badkeys, True)
+eq('非字符串被抓', '值不是字符串的题' in _badkeys, True)
+eq('正常条目没被误伤', '正常题干六个字以上' in _badkeys, False)
+eq('判断题「对」没被误伤', '另一道正常题干题目' in _badkeys, False)
+
+_n = _bs.drop_bad_entries()
+eq('删掉 3 条', _n, 3)
+eq('备份文件已创建', _os.path.exists(_bp + '.bak'), True)
+_left = _json.load(_os.fdopen(_os.open(_bp, _os.O_RDONLY), 'r', encoding='utf-8'))
+eq('剩下 2 条正常的', len(_left), 2)
+eq('剩下的内容对', _left.get('正常题干六个字以上'), 'B')
+
 print('\n' + '=' * 52)
 print(f'通过 {PASS} / 失败 {FAIL} / 共 {PASS + FAIL}')
 print('=' * 52)
