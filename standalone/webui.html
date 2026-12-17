@@ -266,7 +266,7 @@
     </span>
     <span class="hidden" id="mSamplesWrap" title="同一题问几次取多数票：越多越准，token 也跟着翻倍">
       <span class="k">问</span>
-      <input id="mSamples" type="number" min="1" max="5" step="1" value="3">
+      <input id="mSamples" type="number" min="1" max="9" step="1" value="1">
       <span class="k">次</span>
     </span>
   </div>
@@ -445,7 +445,9 @@
     $('sdWrap').classList.toggle('hidden', curMode === 'exam');
     $('mLimitWrap').classList.toggle('hidden', curMode !== 'mastery');
     $('mTargetWrap').classList.toggle('hidden', curMode !== 'mastery');
-    $('mSamplesWrap').classList.toggle('hidden', curMode !== 'mastery');
+    // 「问几次」是所有要调 AI 的模式都该能改的（常规考试/长页面/掌握度/章节），
+    // 以前只在掌握度里显示，别的模式想调采样次数根本找不到入口。
+    $('mSamplesWrap').classList.toggle('hidden', false);
     if($('f-mode')) $('f-mode').textContent = ({
       mastery: '知识点掌握度', chapters: '章节作业全自动',
       scroll: '长页面滚动', exam: '常规考试'

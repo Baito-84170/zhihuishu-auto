@@ -322,7 +322,7 @@ class Console:
             if key in payload and not isinstance(payload[key], bool):
                 return False, f'{key} 必须是布尔值'
         for key, low, high in (('limit', 0, None), ('target_pct', 50, 100),
-                               ('samples', 1, 5)):
+                               ('samples', 1, 9)):
             if key in payload:
                 value = payload[key]
                 if (type(value) is not int or value < low or
@@ -346,7 +346,7 @@ class Console:
         # 自洽采样次数：同一题问几次取多数票。开高了更准，token 也跟着翻倍
         if 'samples' in payload:
             try:
-                raw.setdefault('ai', {})['samples'] = max(1, min(5, int(payload['samples'])))
+                raw.setdefault('ai', {})['samples'] = max(1, min(9, int(payload['samples'])))
             except Exception:
                 pass
 

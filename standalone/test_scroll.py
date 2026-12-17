@@ -210,6 +210,125 @@ sig = inspect.signature(Z.answer_page)
 ok('index' in sig.parameters, 'answer_page 接受 index')
 ok('total' in sig.parameters, 'answer_page 接受 total')
 
+print('\n[5] 跳题防护（答题卡白块的根因）')
+# 以前是「处理过就记 done」。answer_page 一个选项都没点上时，
+# 那道题也会被记成已处理，回扫时永远跳过 —— 用户看到答题卡白块。
+import re as _re  # noqa: E402
+_src = open(os.path.join(HERE, 'zhs_standalone.py'), encoding='utf-8').read()
+_i = _src.index('def run_scroll_loop')
+_j = _src.index('def find_next_button')
+_body = _src[_i:_j]
+
+ok('answered_keys' in _body, '用 answered_keys 记录"真的答上了"')
+ok('done_keys' not in _body, '不再用 done_keys（处理过 ≠ 答上了）')
+ok(_re.search(r'if n:\s*\n\s*answered_total \+= n\s*\n\s*answered_keys\.add',
+              _body) is not None,
+   '只有 n>0 才把题记进 answered_keys')
+ok('这题没点上，下一遍再试' in _body, '没点上会留到下一遍重试')
+ok('tried' in _body and '>= 3' in _body, '同一题最多试 3 次，防死循环')
+ok('还有' in _body and '题没点上' in _body, '收尾会列出没答上的题')
+
+
+print('\n[6] 「问几次」在所有模式都可见')
+# ══════════════════════════════════════════════════════════
+_ui = open(os.path.join(HERE, 'webui.html'), encoding='utf-8').read()
+ok("$('mSamplesWrap').classList.toggle('hidden', false)" in _ui,
+   '「问几次」不再只在掌握度模式显示')
+ok('max="9"' in _ui, '上限提到 9')
+_web = open(os.path.join(HERE, 'zhs_web.py'), encoding='utf-8').read()
+ok("('samples', 1, 9)" in _web, '后端校验上限也是 9')
+ok('min(9,' in _web, '落库时按 9 封顶')
+
+print('\n[7] 真的跑一遍 run_scroll_loop（模拟第 3 题点不上）')
+# ══════════════════════════════════════════════════════════
+# 这一步把整条链路跑起来：假 reader 给 5 道题，answer_page 被换成
+# "前两次调用故意返回 0（没点上）"，验证那一题会被重试而不是被跳过。
+
+_real_screen = Z.screen_size
+Z.screen_size = lambda: (1920, 1080)
+_saved = {
+    'ScreenReader': Z.ScreenReader,
+    'Clicker': Z.Clicker,
+    'Solver': Z.Solver,
+    'answer_page': Z.answer_page,
+    'scroll_question_into_view': Z.scroll_question_into_view,
+    'scroll_page_top': Z.scroll_page_top,
+    'park_mouse': Z.park_mouse,
+    'preflight_quota': Z.preflight_quota,
+    'find_submit_anywhere': Z.find_submit_anywhere,
+}
+try:
+    class _LoopReader:
+        def __init__(self, *a, **k):
+            pass
+
+        def connect(self):
+            return True
+
+        def activate(self):
+            return True
+
+        def read(self):
+            return long_page(5)
+
+        def read_window(self):
+            return self.read()
+
+        @property
+        def win(self):
+            return None
+
+    class _LoopClicker:
+        def __init__(self, *a, **k):
+            pass
+
+    class _LoopSolver:
+        def __init__(self, cfg, log=None):
+            self.stats = {'bank': 0, 'ai': 0, 'miss': 0, 'unmap': 0}
+            self.bank = {}
+            self.quota_exhausted = False
+
+    attempts = {}
+
+    def _fake_answer(reader, clicker, solver, cfg, qs, stop, log,
+                     index=None, total=None):
+        """第 3 题前两次返回 0（模拟点空），之后成功。"""
+        q = qs[0]
+        n = attempts.get(q['key'], 0) + 1
+        attempts[q['key']] = n
+        if '网页重要性度量的核心依据' in q['stem'] and n <= 2:
+            return 0, False          # 没点上
+        return 1, False
+
+    Z.ScreenReader = _LoopReader
+    Z.Clicker = _LoopClicker
+    Z.Solver = _LoopSolver
+    Z.answer_page = _fake_answer
+    Z.scroll_question_into_view = lambda reader, q, tries=6: q
+    Z.scroll_page_top = lambda *a, **k: None
+    Z.park_mouse = lambda: None
+    Z.preflight_quota = lambda cfg, log=None: True
+    Z.find_submit_anywhere = lambda reader, items=None: None
+
+    _logs = []
+    cfg = {'browser_keyword': 'edge', 'dry_run': False, 'auto_submit': False,
+           'ai': {'enabled': False}, 'interval_ms': 0,
+           'verify_before_click': False, 'click_offset_x': 0}
+    res = Z.run_scroll_loop(cfg, config_submit=False,
+                            should_stop=lambda: False, log=_logs.append)
+
+    ok(res['answered'] == 5, f'5 题最后都答上了（实际 {res["answered"]}）')
+    hard = [k for k in attempts if '网页重要性度量' in k]
+    ok(len(hard) == 1, '那道难点的题确实被尝试了')
+    ok(attempts.get(hard[0]) >= 2, f'同一题被重试过（尝试 {attempts.get(hard[0])} 次）')
+    ok(any('没点上，下一遍再试' in l for l in _logs), '日志里说明了"没点上"')
+    ok(not any('没点上（答题卡上会是白块）' in l for l in _logs),
+       '全部答上了，不该报"还有题没点上"')
+finally:
+    Z.screen_size = _real_screen
+    for k, v in _saved.items():
+        setattr(Z, k, v)
+
 print('\n' + '=' * 52)
 print(f'通过 {N - FAIL} / 失败 {FAIL} / 共 {N}')
 print('=' * 52)

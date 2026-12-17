@@ -2313,21 +2313,31 @@ def run_scroll_loop(cfg, config_submit=None, should_stop=None, log=print):
         scroll_page_top(reader)
         time.sleep(0.4)
 
-    # ── 第一遍：从上往下逐题做 ──
-    done_keys = set()
+    # ── 逐题做，做不成的回扫时补 ──
+    # 关键教训：不能"处理过就记 done"。answer_page 可能一个选项都没点上
+    # （滚动没到位、复核找不到题、点空了……），那时如果还记 done，
+    # 这道题就永远跳过了 —— 用户看到的答题卡白块（19、26、27、36、37）
+    # 就是这么来的。所以只把**真的点上了**的记进 answered。
+    answered_keys = set()
+    order_seen = []          # 按出现顺序的题干，用来出"还剩哪些"的清单
     answered_total = 0
     questions_total = 0
+    tried = {}               # key -> 尝试次数
 
-    for sweep in range(1, 4):        # 最多扫 3 遍，补懒加载漏掉的
+    for sweep in range(1, 4):        # 最多扫 3 遍，补漏掉的
         items = reader.read()
         qs = group_questions(items)
         if not qs:
             log(f'第 {sweep} 遍：没识别到题目')
             break
 
-        todo = [q for q in qs if q['key'] not in done_keys]
+        for q in qs:
+            if q['key'] not in order_seen:
+                order_seen.append(q['key'])
+
+        todo = [q for q in qs if q['key'] not in answered_keys]
         if not todo:
-            log(f'第 {sweep} 遍：没有新题目了（共 {len(done_keys)} 题已处理）')
+            log(f'第 {sweep} 遍：全部 {len(qs)} 题都已作答')
             break
 
         log(f'── 第 {sweep} 遍：{len(todo)} 题待做（本页共 {len(qs)} 题）──')
@@ -2341,34 +2351,49 @@ def run_scroll_loop(cfg, config_submit=None, should_stop=None, log=print):
                 empty['stopped'] = True
                 break
 
+            # 同一题总尝试次数封顶 3 次：够把偶发的"点空"补上，
+            # 又不至于在一道永远点不上的题上无限耗时间。
+            if tried.get(q['key'], 0) >= 3:
+                log(f'  [{idx}] · 这题已经试过 3 次，不再试 | {q["stem"][:34]}')
+                continue
+            tried[q['key']] = tried.get(q['key'], 0) + 1
             questions_total += 1
+
             live = q if cfg['dry_run'] else scroll_question_into_view(reader, q)
             if live is None:
-                log(f'  [{idx}] ✗ 滚不到这道题 | {q["stem"][:40]}')
-                done_keys.add(q['key'])
+                log(f'  [{idx}] ✗ 滚不到这道题，留到下一遍 | {q["stem"][:40]}')
                 continue
 
-            n = 0
-            # stopped 必须先初始化：answer_page 抛异常时它不会被赋值，
-            # 下面那句 `if stopped` 就会 UnboundLocalError（我们已经栽过两次）
             stopped = False
+            n = 0
             try:
                 n, stopped = answer_page(reader, clicker, solver, cfg, [live],
                                          stop, log, index=idx, total=len(todo))
-                answered_total += n
             except Exception as e:
                 log(f'  [{idx}] ✗ 作答出错：{type(e).__name__}: {e}')
-            done_keys.add(q['key'])
+            if n:
+                answered_total += n
+                answered_keys.add(q['key'])
+            else:
+                log(f'  [{idx}] ⚠ 这题没点上，下一遍再试 | {q["stem"][:34]}')
             if stopped:
                 empty['stopped'] = True
                 break
 
-        # 滚到最底部，看看有没有懒加载的新题
-        scroll_page(20, down=True, at=(screen_size()[0] // 2,
-                                       int(screen_size()[1] * 0.55)))
-        park_mouse()
+        # 一遍扫完，滚回顶部准备下一遍（懒加载的题这时才出现）
         if empty['stopped'] or stop():
             break
+        scroll_page_top(reader)
+        park_mouse()
+
+    # ── 收尾：把没答上的列清楚 ──
+    missing = [k for k in order_seen if k not in answered_keys]
+    if missing and not empty['stopped']:
+        log(f'⚠ 还有 {len(missing)} 题没点上（答题卡上会是白块）：')
+        for k in missing[:10]:
+            log(f'    · {k[:40]}')
+        if len(missing) > 10:
+            log(f'    … 其余 {len(missing) - 10} 题略')
 
     # ── 提交 ──
     do_submit = cfg.get('auto_submit') if config_submit is None else config_submit
