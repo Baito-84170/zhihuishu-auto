@@ -239,6 +239,7 @@
     <span class="k">模式</span>
     <div class="seg" id="modeSeg">
       <button data-mode="exam" class="on">常规考试</button>
+      <button data-mode="scroll">长页面滚动</button>
       <button data-mode="chapters">章节作业全自动</button>
       <button data-mode="mastery">知识点掌握度</button>
     </div>
@@ -433,19 +434,22 @@
   let curMode = 'exam';
 
   function paintMode(mode){
-    curMode = ['mastery', 'chapters'].includes(mode) ? mode : 'exam';
+    curMode = ['mastery', 'chapters', 'scroll'].includes(mode) ? mode : 'exam';
     for(const b of segEl.querySelectorAll('button[data-mode]')){
+      b.classList.toggle('hidden', false);
       b.classList.toggle('on', b.dataset.mode === curMode);
     }
     $('mAuto').classList.toggle('hidden', curMode !== 'mastery');
     $('mSkip').classList.toggle('hidden', curMode !== 'mastery');
-    // 完成关机：掌握度和章节都能判断"做完了"，常规考试不行
+    // 完成关机：掌握度/章节/长页面都能判断"做完了"，常规考试不行
     $('sdWrap').classList.toggle('hidden', curMode === 'exam');
     $('mLimitWrap').classList.toggle('hidden', curMode !== 'mastery');
     $('mTargetWrap').classList.toggle('hidden', curMode !== 'mastery');
     $('mSamplesWrap').classList.toggle('hidden', curMode !== 'mastery');
-    if($('f-mode')) $('f-mode').textContent =
-      curMode === 'mastery' ? '知识点掌握度' : curMode === 'chapters' ? '章节作业全自动' : '常规考试';
+    if($('f-mode')) $('f-mode').textContent = ({
+      mastery: '知识点掌握度', chapters: '章节作业全自动',
+      scroll: '长页面滚动', exam: '常规考试'
+    })[curMode] || '常规考试';
   }
 
   async function pushMode(){

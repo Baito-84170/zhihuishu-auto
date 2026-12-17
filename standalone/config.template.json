@@ -3,7 +3,7 @@
   "dry_run": false,
   "_dry_run": "true=只识别不点击；false=真的点",
   "mode": "exam",
-  "_mode": "exam=常规考试；mastery=知识点掌握度；chapters=章节作业全自动",
+  "_mode": "exam=常规考试（一屏一题，有「下一题」）；scroll=长页面滚动（所有题目在同一页，逐题滚动作答，最后提交）；mastery=知识点掌握度；chapters=章节作业全自动",
   "interval_ms": 800,
   "_interval_ms": "每次点击之间的间隔毫秒。别低于 400。",
   "browser_keyword": "edge",

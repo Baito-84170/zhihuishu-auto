@@ -74,7 +74,9 @@ except ImportError:
 # ══════════════════════════════════════════════════════════════════
 DEFAULT_CONFIG = {
     "dry_run": True,
-    # "exam"    = 一场考试/作业，答完一屏翻下一屏（老模式）
+    # "exam"    = 一场考试/作业，答完一屏翻下一屏（老模式，有「下一题」按钮）
+    # "scroll"  = 长页面滚动式：所有题目排在同一页，没有「下一题」，
+    #             一题一题往下滚着做，最后点提交（如 istp-learning-center）
     # "mastery" = 知识点掌握度：116 个方框逐个进去答题 → 提交 → 退回列表 → 下一个
     "mode": "exam",
     "interval_ms": 800,
@@ -2016,8 +2018,12 @@ def probe_mode(cfg, log=print):
 
     qs = group_questions(items)
     log(f'===== 识别到 {len(qs)} 道题 =====')
+    _w, _h = screen_size()
+    off = 0
     for i, q in enumerate(qs, 1):
         log(f'[{i}] 题型={q["type"]}  题干: {q["stem"][:70]}')
+        if not on_screen(_w // 2, q['top']):
+            off += 1
         for o in q['options']:
             log(f'     {o["letter"]}. {o["label"][:56]}    @({o["cx"]},{o["cy"]})')
         # 四个选项的 x 本该相同。不一致说明抓到了整行宽的容器节点，
@@ -2025,6 +2031,11 @@ def probe_mode(cfg, log=print):
         xs = sorted({o['cx'] for o in q['options']})
         if len(xs) > 1:
             log(f'  ⚠ 选项 x 不一致: {xs} —— 点击大概率点空，先别开"开始"')
+
+    if off:
+        log(f'ℹ 其中 {off} 道题在视口外（长页面式）。')
+        log('  用「长页面滚动」模式：它会逐题滚到视口再作答。')
+        log('  用「常规考试」模式只能在当前一屏里做。')
 
     if not qs:
         log('前 40 个文本节点（排查用）:')
@@ -2155,9 +2166,242 @@ def run_mode(cfg, once=False, limit=None, should_stop=None):
     if mode == 'chapters':
         from zhs_chapters import run_chapters
         return run_chapters(cfg, should_stop=should_stop)
+    if mode == 'scroll':
+        return run_scroll_loop(cfg, should_stop=should_stop)
     if mode in ('mastery', 'kp', '掌握度'):
         return run_mastery_loop(cfg, should_stop=should_stop, limit=limit)
     return run_loop(cfg, once=once, should_stop=should_stop)
+
+
+def find_submit_anywhere(reader, items=None):
+    """
+    找页面上那个「提交作业 / 提交作答 / 交卷」的大按钮。
+
+    「提交作答」是实测遇到的（istp-learning-center 的作业页），
+    所以除了枚举文案，再加一条"含提交且很短"的兜底。
+    """
+    pat = re.compile(r'^\s*(提交作业|提交作答|提交答案|提交试卷|确认提交'
+                     r'|提交|交卷|交卷并离开|提交并查看成绩)\s*$')
+    fuzzy = re.compile(r'提交')
+    pools = [items] if items is not None else []
+    try:
+        pools.append(reader.read())
+    except Exception:
+        pass
+    try:
+        pools.append(reader.read_window())
+    except Exception:
+        pass
+    for pool in pools:
+        cands = [it for it in (pool or [])
+                 if pat.match(it['text'].strip()) and it.get('enabled', True)]
+        if not cands:
+            # 兜底：文字很短又带"提交"的，也算（防文案再变）
+            cands = [it for it in (pool or [])
+                     if (len(it['text'].strip()) <= 10 and it.get('enabled', True)
+                         and fuzzy.search(it['text']))]
+        if cands:
+            # 提交按钮一般在最下面，取最靠下的
+            cands.sort(key=lambda it: it['y'], reverse=True)
+            return cands[0]
+    return None
+
+
+def scroll_question_into_view(reader, q, tries=6):
+    """
+    把某道题滚进视口，返回它**最新**的题目数据（拿不到就返回 None）。
+
+    长页面式考试（所有题目渲染在同一页、没有「下一题」）必须这样处理：
+    UIA 能读到全部题目的坐标，但视口外的坐标在屏幕外，点不到。
+    一题一题滚过去，才能保证每次点击都落在真东西上。
+    """
+    for _ in range(max(1, tries)):
+        live = locate_question_now(reader, q)
+        if live is None:
+            return None
+        opts = live.get('options') or []
+        if not opts:
+            return live
+        _w, h = screen_size()
+
+        def _vis(y):
+            return on_screen(_w // 2, y) and not in_dead_zone(y)
+
+        # 判定"这题整块都能点"：题干在视口里，且**所有选项**的 y 都在视口内。
+        # 以前只要求"至少 2 个点可见"，题干刚露头就算过关，结果选项还在
+        # 屏幕外就开始点 —— 那种点击要么落空，要么点到别的题上。
+        if _vis(live['top']) and all(_vis(o['cy']) for o in opts):
+            return live
+
+        # 判断该往上还是往下滚：题目在屏幕下半区就往下滚
+        down = live['top'] > h * 0.5
+        # 滚轮落点放页面中间，避开右侧答题卡/侧栏
+        anchor = (_w // 2, int(h * 0.55))
+        scroll_page(3, down=down, at=anchor)
+        park_mouse()
+    return locate_question_now(reader, q)
+
+
+def locate_question_now(reader, q):
+    """
+    按题干重新定位一道题（题干 + 各选项的最新坐标）。
+
+    和 locate_options_now 的区别：这个连题干坐标一起返回，因为
+    "这题在不在视口里"要看题干的 y。
+    """
+    want = norm(q.get('stem') or '')
+    if not want or len(want) < 6:
+        return None
+    try:
+        items = reader.read()
+    except Exception:
+        return None
+    qs = group_questions(items)
+    for cand in qs:
+        if cand['key'] == q['key'] or norm(cand['stem']) == want:
+            return cand
+    # 退一步：前缀匹配（页面重排后题干可能被截断）
+    head = want[:24]
+    for cand in qs:
+        if cand['key'].startswith(head):
+            return cand
+    return None
+
+
+def run_scroll_loop(cfg, config_submit=None, should_stop=None, log=print):
+    """
+    长页面滚动式考试：所有题目在同一页，没有「下一题」，靠滚动往下做完。
+
+    用户截图那种（istp-learning-center / mytask / taskDetails）就是这种：
+    题目 1、2、3 一路往下排，右边是答题卡，最下面一个「提交作答」。
+
+    流程：
+      1. 读一遍页面，把能看到的题全部收集起来（UIA 给的是整棵文档树，
+         视口外的题也在里面，但坐标在屏幕外、点不到）
+      2. 逐个题目：滚到视口 → 重新定位 → 作答
+      3. 滚到底后重新收集一遍（懒加载的题这时才出现），补做漏掉的
+      4. 全部答完再点提交
+    """
+    stop = should_stop or (lambda: False)
+    empty = {'bank': 0, 'ai': 0, 'miss': 0, 'rounds': 0, 'stopped': False,
+             'questions': 0, 'answered': 0, 'complete': False}
+
+    reader = ScreenReader(cfg['browser_keyword'])
+    if not reader.connect():
+        log('❌ 连不上浏览器页面')
+        return empty
+
+    solver = Solver(cfg, log=log)
+    clicker = Clicker(cfg)
+    log(f'✅ 已连接 | 题库 {len(solver.bank)} 条 | '
+        f'AI {"开" if cfg["ai"]["enabled"] else "关"} | '
+        f'{"干跑" if cfg["dry_run"] else "实点"}')
+    log('📜 长页面模式：题目都在同一页，逐题滚动作答')
+
+    if not preflight_quota(cfg, log=log):
+        return empty
+
+    items = reader.read()
+    if has_captcha(items):
+        log('⚠ 出现验证码，已停止')
+        empty['stopped'] = True
+        return empty
+
+    if not cfg['dry_run']:
+        reader.activate()
+        time.sleep(0.4)
+        scroll_page_top(reader)
+        time.sleep(0.4)
+
+    # ── 第一遍：从上往下逐题做 ──
+    done_keys = set()
+    answered_total = 0
+    questions_total = 0
+
+    for sweep in range(1, 4):        # 最多扫 3 遍，补懒加载漏掉的
+        items = reader.read()
+        qs = group_questions(items)
+        if not qs:
+            log(f'第 {sweep} 遍：没识别到题目')
+            break
+
+        todo = [q for q in qs if q['key'] not in done_keys]
+        if not todo:
+            log(f'第 {sweep} 遍：没有新题目了（共 {len(done_keys)} 题已处理）')
+            break
+
+        log(f'── 第 {sweep} 遍：{len(todo)} 题待做（本页共 {len(qs)} 题）──')
+        for idx, q in enumerate(todo, 1):
+            if stop():
+                log('⏹ 已停止')
+                empty['stopped'] = True
+                break
+            if getattr(solver, 'quota_exhausted', False):
+                log('⛔ 额度用完，不再往下问了')
+                empty['stopped'] = True
+                break
+
+            questions_total += 1
+            live = q if cfg['dry_run'] else scroll_question_into_view(reader, q)
+            if live is None:
+                log(f'  [{idx}] ✗ 滚不到这道题 | {q["stem"][:40]}')
+                done_keys.add(q['key'])
+                continue
+
+            n = 0
+            # stopped 必须先初始化：answer_page 抛异常时它不会被赋值，
+            # 下面那句 `if stopped` 就会 UnboundLocalError（我们已经栽过两次）
+            stopped = False
+            try:
+                n, stopped = answer_page(reader, clicker, solver, cfg, [live],
+                                         stop, log, index=idx, total=len(todo))
+                answered_total += n
+            except Exception as e:
+                log(f'  [{idx}] ✗ 作答出错：{type(e).__name__}: {e}')
+            done_keys.add(q['key'])
+            if stopped:
+                empty['stopped'] = True
+                break
+
+        # 滚到最底部，看看有没有懒加载的新题
+        scroll_page(20, down=True, at=(screen_size()[0] // 2,
+                                       int(screen_size()[1] * 0.55)))
+        park_mouse()
+        if empty['stopped'] or stop():
+            break
+
+    # ── 提交 ──
+    do_submit = cfg.get('auto_submit') if config_submit is None else config_submit
+    if not empty['stopped'] and not cfg['dry_run'] and do_submit:
+        btn = find_submit_anywhere(reader)
+        if btn:
+            log(f'→ 点「{btn["text"].strip()}」提交')
+            if click_item(reader, clicker, btn, log):
+                time.sleep(1.0)
+                try:
+                    from zhs_chapters import finish_assignment
+                    ok = finish_assignment(reader, clicker, cfg, stop, log,
+                                           solver=solver)
+                    log('✅ 已确认提交成功' if ok else '✗ 未确认提交成功')
+                    empty['complete'] = bool(ok)
+                except Exception as e:
+                    log(f'⚠ 提交确认出错：{type(e).__name__}: {e}')
+        else:
+            log('没有找到提交按钮，停下来（可能需要自己点提交）')
+
+    empty['bank'] = solver.stats['bank']
+    empty['ai'] = solver.stats['ai']
+    empty['miss'] = solver.stats['miss']
+    empty['answered'] = answered_total
+    log(f'合计：{questions_total} 题 · 作答 {answered_total} · '
+        f'题库 {empty["bank"]} · AI {empty["ai"]} · 未命中 {empty["miss"]}')
+    if empty['complete']:
+        log('✅ 这一趟做完了')
+    elif empty['stopped']:
+        log('⏹ 提前停止，没做完')
+    else:
+        log('⚠ 没做完：确认题目都答完后手动点提交')
+    return empty
 
 
 def find_next_button(items):
@@ -2635,12 +2879,16 @@ def save_mastery_state(cfg, st):
         return False
 
 
-def answer_page(reader, clicker, solver, cfg, qs, should_stop=None, log=print):
+def answer_page(reader, clicker, solver, cfg, qs, should_stop=None, log=print,
+                index=None, total=None):
     """
     答完当前这一屏的所有题。返回 (作答数, 是否被停止)。
 
     常规考试和知识点掌握度两个模式共用这一份 —— 之前这段代码
     只写在 run_loop 里，加新模式就得复制一遍，迟早两边不一致。
+
+    index / total：长页面模式一次只传一道题进来，用它们把日志编号
+    显示成"第 3/16 题"而不是每道都是 [1]。
     """
     stop = should_stop or (lambda: False)
     answered, stopped = 0, False
@@ -2651,6 +2899,12 @@ def answer_page(reader, clicker, solver, cfg, qs, should_stop=None, log=print):
             stopped = True
             break
 
+        # 日志里的编号：单屏模式用本轮序号，长页面模式用"第几/共几"
+        if index is not None:
+            label = f'{index}/{total}' if total else str(index)
+        else:
+            label = str(i)
+
         if getattr(solver, 'quota_exhausted', False):
             log('⛔ 额度用完，不再往下问了')
             stopped = True
@@ -2658,19 +2912,19 @@ def answer_page(reader, clicker, solver, cfg, qs, should_stop=None, log=print):
 
         ans, how = solver.solve(q)
         if not ans:
-            log(f'  [{i}] ✗ 未命中 | {q["stem"][:44]}')
+            log(f'  [{label}] ✗ 未命中 | {q["stem"][:44]}')
             continue
         tg = targets_for(q, ans)
         if not tg:
             # 映射失败最容易被忽略：AI 给了答案、日志里也有，但这题其实没点。
             # 把题干和选项一起打出来，才能看出是答案形式不对还是识别歪了。
             solver.stats['unmap'] = solver.stats.get('unmap', 0) + 1
-            log(f'  [{i}] ✗ 答案 {ans} 无法映射到选项 | 题干: {q["stem"][:56]}'
+            log(f'  [{label}] ✗ 答案 {ans} 无法映射到选项 | 题干: {q["stem"][:56]}'
                 f' | 选项: {"".join(o["letter"] for o in q["options"])}')
             continue
 
         letters = ''.join(t['letter'] for t in tg)
-        log(f'  [{i}] {q["type"]:<7s} → {letters} ({how}) | {q["stem"][:40]}')
+        log(f'  [{label}] {q["type"]:<7s} → {letters} ({how}) | {q["stem"][:40]}')
 
         if cfg['dry_run']:
             for t in tg:

@@ -305,8 +305,8 @@ class Console:
         mode = (payload.get('mode') or '').strip().lower()
         if mode in ('kp', '掌握度'):
             mode = 'mastery'
-        if mode not in ('exam', 'mastery', 'chapters'):
-            return False, 'mode 只能是 exam / mastery / chapters'
+        if mode not in ('exam', 'mastery', 'chapters', 'scroll'):
+            return False, 'mode 只能是 exam / scroll / mastery / chapters'
 
         try:
             with open(self.cfg_path, encoding='utf-8') as f:
@@ -526,6 +526,14 @@ class Console:
             from zhs_chapters import run_chapters
             cfg = dict(self.cfg, dry_run=True)
             return run_chapters(cfg, should_stop=self.stop_event.is_set, log=self.log)
+        if self.cfg.get('mode') == 'scroll':
+            # 长页面模式只读当前视图，不滚动 —— 让用户先确认识别对不对
+            self.log('── 扫描当前页面（长页面模式，只读不滚）──')
+            n = core.probe_mode(self.cfg, log=self.log)
+            self.log(f'── 扫描结束：{n} 道题 ──')
+            if n == 0:
+                self.log('没识别到题。确认题目页是【当前激活的标签页】，不是后台标签。')
+            return
         self.log('── 扫描当前页面 ──')
         n = core.probe_mode(self.cfg, log=self.log)
         self.log(f'── 扫描结束：{n} 道题 ──')
@@ -538,6 +546,11 @@ class Console:
         if cfg.get('mode') == 'chapters':
             from zhs_chapters import run_chapters
             return run_chapters(cfg, should_stop=self.stop_event.is_set, log=self.log)
+        if cfg.get('mode') == 'scroll':
+            self.log('── 干跑：长页面滚动模式，不滚动、不点击 ──')
+            return core.run_scroll_loop(cfg, config_submit=False,
+                                        should_stop=self.stop_event.is_set,
+                                        log=self.log)
         if (cfg.get('mode') or 'exam') == 'mastery':
             self.log('── 干跑：会滚动和悬浮读取掌握度，不答题、不提交 ──')
             core.run_mastery_loop(cfg, should_stop=self.stop_event.is_set, log=self.log)
@@ -552,6 +565,10 @@ class Console:
             from zhs_chapters import run_chapters
             self.log('── 章节作业全自动：答题 → 保存 → 提交 → 下一章 ──')
             return run_chapters(cfg, should_stop=self.stop_event.is_set, log=self.log)
+        if cfg.get('mode') == 'scroll':
+            self.log('── 实点开始：长页面滚动模式（逐题滚动作答）──')
+            return core.run_scroll_loop(cfg, should_stop=self.stop_event.is_set,
+                                        log=self.log)
         if (cfg.get('mode') or 'exam') == 'mastery':
             self.log('── 实点开始：知识点掌握度模式 ──')
             core.run_mastery_loop(cfg, should_stop=self.stop_event.is_set, log=self.log)
