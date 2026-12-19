@@ -194,16 +194,128 @@ def resource_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 
+def user_data_dir():
+    """%LOCALAPPDATA%\\ZHS-Assistant，取不到就返回空串。"""
+    try:
+        base = os.environ.get('LOCALAPPDATA') or os.environ.get('APPDATA')
+        if base:
+            return os.path.join(base, 'ZHS-Assistant')
+    except Exception:
+        pass
+    return ''
+
+
+def default_config_path():
+    """
+    出厂默认配置在哪。
+
+    发布包里叫 config.default.json；源码目录里叫 config.template.json。
+    两个都认 —— 否则开发时跑一下会自动生成一份空配置，
+    把已有的设置盖住。
+    """
+    for base in (app_dir(), resource_dir()):
+        if not base:
+            continue
+        for fname in ('config.default.json', 'config.template.json'):
+            p = os.path.join(base, fname)
+            if os.path.exists(p):
+                return p
+    return ''
+
+
+def user_config_path(name='config.json'):
+    """
+    用户配置该放哪 —— 它的位置决定了升级会不会丢 key。
+
+    优先级：
+      1. 程序目录里**已有** config.json（老用户，原地继续用，别搬家）
+      2. 用户数据目录（%LOCALAPPDATA%\\ZHS-Assistant\\config.json）
+      3. 程序目录（本地数据目录不可写时的兜底）
+
+    为什么不直接放程序目录：每次升级解压覆盖，config.json 会被出厂配置
+    顶掉，用户就得重新填一遍 API key。搬到用户数据目录就彻底不受影响。
+    """
+    if os.path.isabs(name):
+        return name
+    legacy = os.path.join(app_dir(), name)
+    if os.path.exists(legacy):
+        return legacy
+    base = user_data_dir()
+    if base:
+        try:
+            os.makedirs(base, exist_ok=True)
+            return os.path.join(base, name)
+        except Exception:
+            pass
+    return legacy
+
+
+def ensure_user_config(name='config.json', log=None):
+    """
+    保证用户配置文件存在：没有就从出厂默认复制一份（并清空凭据）。
+
+    这样安装包可以只带 config.default.json、不带 config.json ——
+    升级解压时永远不会覆盖用户自己的配置。
+    """
+    target = user_config_path(name)
+    if os.path.exists(target):
+        return target
+    src = default_config_path()
+    if not src:
+        return target            # 没有出厂模板：调用方会退回内置 DEFAULT_CONFIG
+    try:
+        os.makedirs(os.path.dirname(target) or '.', exist_ok=True)
+        with open(src, 'r', encoding='utf-8') as f:
+            body = f.read()
+        try:
+            data = json.loads(body)
+            ai = data.get('ai') or {}
+            ai['api_key'] = ''
+            ai['relay_code'] = ''
+            ai['mode'] = ''
+            data['ai'] = ai
+            body = json.dumps(data, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+        with open(target, 'w', encoding='utf-8') as f:
+            f.write(body)
+        if log:
+            log(f'已在 {target} 创建配置文件')
+    except Exception:
+        pass
+    return target
+
+
 def resolve_side_file(name, default='config.json'):
     """
-    在几个地方找同名的可编辑文件：exe 旁边 → 资源包里 → 当前工作目录。
-    找不到就返回 exe 旁边的路径（调用方会退回默认配置）。
+    在几个地方找同名文件：程序目录 → 用户数据目录 → 资源包 → 当前工作目录。
+    找不到就返回**用户**该用的路径（调用方会退回默认配置）。
+
+    config.json 走专门分支：老位置已有就用它，否则用户数据目录 ——
+    保证升级覆盖解压不会丢配置。
     """
     if not name:
         name = default
     if os.path.isabs(name):
         return name
-    for base in (app_dir(), resource_dir(), os.getcwd()):
+    if name == 'config.json':
+        return user_config_path(name)
+    # 题库同理：升级覆盖解压不能把攒了几百条的 bank.json 顶掉
+    if name == 'bank.json':
+        legacy_bank = os.path.join(app_dir(), name)
+        if os.path.exists(legacy_bank):
+            return legacy_bank
+        base = user_data_dir()
+        if base:
+            try:
+                os.makedirs(base, exist_ok=True)
+                return os.path.join(base, name)
+            except Exception:
+                pass
+        return legacy_bank
+    for base in (app_dir(), user_data_dir(), resource_dir(), os.getcwd()):
+        if not base:
+            continue
         p = os.path.join(base, name)
         if os.path.exists(p):
             return p
@@ -212,7 +324,18 @@ def resolve_side_file(name, default='config.json'):
 
 def load_config(path):
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    # 先解析路径，再看文件在不在 —— 顺序反了就不会触发自动创建
+    # （Console 传进来的是绝对路径，早先那版判断 `path in ('config.json',)`
+    # 永远不成立，结果配置文件根本没被创建出来）。
     path = resolve_side_file(path, 'config.json')
+    if not (path and os.path.exists(path)):
+        # 配置文件不存在就按出厂默认造一份 —— 安装包里根本不用带
+        # config.json，用户升级覆盖解压也不会把已有配置顶掉。
+        try:
+            ensure_user_config('config.json')
+        except Exception:
+            pass
+        path = resolve_side_file('config.json', 'config.json')
     if path and os.path.exists(path):
         with open(path, 'r', encoding='utf-8') as f:
             user = json.load(f)

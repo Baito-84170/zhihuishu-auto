@@ -33,7 +33,7 @@ JUNK = ('ai_log.jsonl', 'mastery_state.json', 'result_page.txt',
         'config.json.bak', '@AutomationLog.txt', '启动失败.log', 'selfcheck.log',
         'last_error.log', '运行日志.log', '.browser-profile')
 
-README = """智慧树助手 · 免安装版
+README = r"""智慧树助手 · 免安装版
 ====================================
 
 启动
@@ -96,9 +96,16 @@ README = """智慧树助手 · 免安装版
     · 章节模式依赖 assets/ 里的两张按钮模板图，别删
 
 文件
-    config.json    你的设置（API key / 额度码在这里）
-    bank.json      题库，做过一遍会慢慢攒起来
-    删除 config.json 会重新弹出首次向导
+    config.default.json   出厂默认配置（只读，升级会覆盖它，别在这里填 key）
+    bank.json             题库，做过一遍会慢慢攒起来
+
+  你的设置（API key / 额度码）保存在：
+    %LOCALAPPDATA%\ZHS-Assistant\config.json
+
+  **升级时整个文件夹覆盖解压也不会丢配置** —— 配置不在这个目录里。
+  想重来一遍首次向导：删掉上面那个 config.json 即可。
+
+  如果你是第一次用（还没有那个文件），程序会自动按出厂默认创建。
 """
 
 
@@ -154,20 +161,39 @@ def main():
     else:
         print(f'  ⚠ 没有 {ASSET_DIR}/ —— 成绩页视觉识别会失效')
 
-    print('=== 重置为出厂配置（不带任何 key）===')
-    shutil.copy2(os.path.join(HERE, 'config.template.json'),
-                 os.path.join(OUT, 'config.json'))
-    with open(os.path.join(OUT, 'config.json'), encoding='utf-8') as f:
+    print('=== 写出厂配置（不带任何 key）===')
+    # 关键：包里**只放 config.default.json，不放 config.json**。
+    # 以前直接写 config.json，用户升级时解压覆盖就把自己的 API key 顶掉了，
+    # 每次更新都得重新填一遍。现在真正的用户配置在
+    # %LOCALAPPDATA%\ZHS-Assistant\config.json，升级碰不到。
+    tpl_src = os.path.join(HERE, 'config.template.json')
+    with open(tpl_src, encoding='utf-8') as f:
         cfg = json.load(f)
     ai = cfg.get('ai') or {}
-    print(f'  config.json: mode={ai.get("mode")!r} api_key={ai.get("api_key")!r} '
+    ai['api_key'] = ''
+    ai['relay_code'] = ''
+    ai['mode'] = ''
+    cfg['ai'] = ai
+    print(f'  config.default.json: mode={ai.get("mode")!r} api_key={ai.get("api_key")!r} '
           f'relay_code={ai.get("relay_code")!r}')
     if ai.get('api_key') or ai.get('relay_code'):
         print('  ✗ 模板里居然有凭据，停下')
         return 1
+    with open(os.path.join(OUT, 'config.default.json'), 'w', encoding='utf-8') as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    # 老版本留下的 config.json 不能进包
+    stale = os.path.join(OUT, 'config.json')
+    if os.path.exists(stale):
+        os.remove(stale)
+        print('  已移除 dist 里的 config.json（不该进包）')
 
-    with open(os.path.join(OUT, 'bank.json'), 'w', encoding='utf-8') as f:
-        f.write('{}')
+    # 题库也不进包：用户攒的 bank.json 在 %LOCALAPPDATA%，
+    # 包里放一个空的会把升级前攒的东西顶掉。
+    stale_bank = os.path.join(OUT, 'bank.json')
+    if os.path.exists(stale_bank):
+        os.remove(stale_bank)
+        print('  已移除 dist 里的 bank.json（不该进包）')
+
     ver = read_version()
     with open(os.path.join(OUT, '使用说明.txt'), 'w', encoding='utf-8-sig') as f:
         f.write(f'v{ver}\n' + README)

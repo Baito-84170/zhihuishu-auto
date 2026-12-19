@@ -717,7 +717,9 @@ def serve(start_port, host='127.0.0.1', tries=20):
 
 def main():
     ap = argparse.ArgumentParser(description='智慧树答题 · 网页控制台')
-    ap.add_argument('--config', default=os.path.join(HERE, 'config.json'), help='配置文件')
+    # 不能写死 HERE/config.json —— 用户配置现在可能在
+    # %LOCALAPPDATA%\ZHS-Assistant\，由 core 去解析
+    ap.add_argument('--config', default='config.json', help='配置文件')
     ap.add_argument('--port', type=int, default=8765, help='起始端口（占用则自动往后找）')
     ap.add_argument('--no-browser', action='store_true', help='不自动打开浏览器')
     args = ap.parse_args()

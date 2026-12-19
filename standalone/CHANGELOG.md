@@ -1,5 +1,60 @@
 # 更新记录
 
+## v1.4.0
+
+**修「每次更新都要重新输入 API key」**
+
+原因很直接：打包脚本每次都把 `config.template.json` 复制成
+**程序目录里的 `config.json`**。用户升级时把新包解压到原目录覆盖，
+自己的 key 就被出厂配置顶掉了。
+
+**改了配置放哪**
+
+| | 以前 | 现在 |
+|---|---|---|
+| 你的设置 | `程序目录\config.json` | `%LOCALAPPDATA%\ZHS-Assistant\config.json` |
+| 题库 | `程序目录\bank.json` | `%LOCALAPPDATA%\ZHS-Assistant\bank.json` |
+| 出厂默认 | `config.json` | `config.default.json`（只读，随包更新） |
+
+`%LOCALAPPDATA%` 是 `C:\Users\你的用户名\AppData\Local`。**升级时整个
+文件夹覆盖解压也碰不到它**，key 和题库都不会丢。
+
+**老用户不受影响**
+
+程序会先看程序目录里有没有旧的 `config.json` / `bank.json`：
+
+- **有** → 原地继续用（不搬家，否则你会以为配置"消失"了）
+- **没有** → 用 `%LOCALAPPDATA%` 下的，没有就按出厂默认创建
+
+所以你现在这台机器升级后，现有配置会**继续生效**；下次重装或换目录，
+新位置才会启用。
+
+**包里不再带 config.json**
+
+以后只有 `config.default.json`（永远不含凭据）。程序首次运行发现没有
+用户配置，会自动按出厂默认造一份，并把 `api_key` / `relay_code` /
+`ai.mode` 强制清空 —— 防止我这边误把真 key 打进模板。
+
+**顺手修的**
+
+- `zhs_web.py` 的 `--config` 默认值写死了 `HERE/config.json`，绕过新逻辑，
+  改成相对名交给 core 解析
+- `load_config` 的判断顺序反了（先判断是不是字面量 `config.json`，再解析
+  路径），导致传绝对路径时不会触发自动创建
+- 源码目录只有 `config.template.json` 时也算出厂模板，避免开发时跑一次就
+  生成空配置
+
+**测试**
+
+新增 `test_config_path.py` 31 项，其中 `[8]` 是端到端的：
+
+1. 装 v1，只有出厂配置 → 读到默认值
+2. 用户填 `sk-precious`
+3. **把整个程序目录删掉**，重新铺一份新包
+4. 再读 → key 还在、AI 模式还在、其它设置也保留
+
+全套 564 项 + 前端 5 项通过。
+
 ## v1.3.1
 
 **修长页面模式跳题（答题卡白块）**
