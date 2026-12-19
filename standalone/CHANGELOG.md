@@ -1,5 +1,81 @@
 # 更新记录
 
+## v1.5.0
+
+**两个都要：单文件 exe + 桌面快捷方式**
+
+### ① 单文件 exe
+
+Release 里多一个 `智慧树助手.exe`，**21.6 MB，就一个文件**。
+下载、双击，不需要解压、不需要文件夹。
+
+技术上没走 PyInstaller，原因很实际：
+
+- PyInstaller 的单文件包每次启动都要把 40+ MB 解压到 `%TEMP%`，慢
+- 未签名的单文件 PE 容易被 **Smart App Control** 直接拦掉（我们之前
+  就栽在这个上，才改用便携文件夹）
+
+改成"外壳 exe + 内嵌 zip"：
+
+```
+智慧树助手.exe  (21.6 MB)
+├── 外壳：用 Windows 自带的 csc.exe 编译，无外部依赖
+└── 内嵌：runtime + 所有 .py + webui + assets
+```
+
+首次运行解压到 `%LOCALAPPDATA%\ZHS-Assistant\_runtime\`，**之后复用**。
+实测第二次启动 3 秒内起来，和文件夹版一样快。
+
+目录分工（这也是 v1.4.0 那条的延续）：
+
+```
+%LOCALAPPDATA%\ZHS-Assistant\
+├── config.json      你的配置 —— exe 升级不碰它
+├── bank.json        题库
+└── _runtime\        程序本体 —— 版本变了才重新解压
+```
+
+外壳靠内嵌的 `.version` 判断要不要重新解压，所以**换版本会自动更新**，
+不用手动删。
+
+### ② 桌面快捷方式
+
+便携版文件夹里多了 `建快捷方式.cmd`，双击后：
+
+- 桌面出现 **智慧树助手** 图标
+- 开始菜单也有一个
+
+以后不用每次进文件夹找 `启动.cmd`。
+
+（单文件 exe 本身就在桌面上，不需要快捷方式；这个功能是给便携版用的。）
+
+**注意**：快捷方式存的是**绝对路径**。把程序文件夹挪到别处后，
+到新位置再双击一次 `建快捷方式.cmd` 就会重新指向。
+
+**实现细节**
+
+- 桌面路径用 `SHGetFolderPathW` 取，不是拼 `%USERPROFILE%\Desktop`
+  ——OneDrive 会把桌面重定向，拼字符串会建到错的地方
+- 建 `.lnk` 走临时 VBScript（`WScript.Shell`），因为中文路径 + 引号
+  在命令行里转义太容易出错
+- VBScript 文件写 UTF-16LE，中文路径才不会乱码
+
+**发布流程**
+
+`发布.py` 现在会自动：
+
+1. `pack_release.py` → 免安装 zip
+2. `make_single_exe.py` → 单文件 exe
+3. 两个资产都上传到同一个 Release
+
+**测试**
+
+新增 `test_packaging.py` 31 项：桌面/开始菜单路径探测、VBScript 转义、
+**真的建一个 .lnk 再用 COM 读回来核对目标和目录**、exe 构建脚本各项检查
+（payload 包含 runtime/assets、不含用户配置、PE 头合法）。
+
+全套 587 项 + 前端 5 项通过。
+
 ## v1.4.0
 
 **修「每次更新都要重新输入 API key」**

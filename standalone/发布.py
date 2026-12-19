@@ -30,6 +30,9 @@ DIST = os.path.join(HERE, 'dist')
 VERSION_FILE = os.path.join(HERE, 'VERSION')
 ZIP_CN = '智慧树助手-免安装版.zip'
 ZIP_ASCII = 'ZHS-Assistant-Portable.zip'
+# 单文件版：客户端只下一个 exe 就能用，不用解压
+EXE_CN = '智慧树助手.exe'
+EXE_ASCII = 'ZHS-Assistant.exe'
 IDENTITY = ('Baito-84170', 'Baito-84170@users.noreply.github.com')
 REPO_SLUG = 'Baito-84170/zhihuishu-auto'
 
@@ -146,20 +149,29 @@ def main():
         print('  VERSION 已更新')
 
     # ---------- 1. 打包 ----------
-    step('1/5 打包免安装版')
+    step('1/5 打包免安装版 + 单文件 exe')
     if args.dry_run:
         print('  （预演跳过）')
     else:
         run([sys.executable, 'pack_release.py'], cwd=HERE)
+        # 单文件 exe：外壳 + 内嵌 payload，客户端只看到一个文件
+        run([sys.executable, 'make_single_exe.py'], cwd=HERE)
 
     zip_cn = os.path.join(DIST, ZIP_CN)
     zip_en = os.path.join(DIST, ZIP_ASCII)
+    exe_cn = os.path.join(DIST, EXE_CN)
+    exe_en = os.path.join(DIST, EXE_ASCII)
     if not args.dry_run:
         if not os.path.exists(zip_cn):
             raise Fail(f'没找到 {zip_cn}')
         shutil.copy2(zip_cn, zip_en)
         mb = os.path.getsize(zip_cn) / 1024 / 1024
         print(f'  {ZIP_CN}  {mb:.1f} MB')
+        if os.path.exists(exe_cn):
+            shutil.copy2(exe_cn, exe_en)
+            print(f'  {EXE_CN}  {os.path.getsize(exe_cn) / 1024 / 1024:.1f} MB')
+        else:
+            print('  [!] 没生成单文件 exe（csc 不可用？），只发免安装版')
 
     # ---------- 2. 提交 ----------
     step('2/5 提交源码')
@@ -206,8 +218,14 @@ def main():
             print(f'  新建 Release {tag}')
         else:
             print(f'  Release {tag} 已存在，覆盖资产')
-        run(['gh', 'release', 'upload', tag, zip_en,
-             '--repo', REPO_SLUG, '--clobber'])
+        assets = [zip_en]
+        if os.path.exists(exe_en):
+            assets.append(exe_en)
+        for a in assets:
+            run(['gh', 'release', 'upload', tag, a,
+                 '--repo', REPO_SLUG, '--clobber'])
+        print(f'  上传了 {len(assets)} 个资产：' +
+              '、'.join(os.path.basename(a) for a in assets))
 
     # ---------- 5. 校验 ----------
     step('5/5 校验')

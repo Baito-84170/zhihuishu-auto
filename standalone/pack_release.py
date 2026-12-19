@@ -25,8 +25,10 @@ ZIP_NAME = '智慧树助手-免安装版'
 APP_FILES = ('zhs_desktop.py', 'zhs_web.py', 'zhs_standalone.py', 'webui.html',
              'selfcheck.py', 'VERSION',
              # v1.1.0 起：章节作业全自动 + 成绩页按钮视觉识别
-             'zhs_chapters.py', 'zhs_popup_vision.py')
-CMD_FILES = ('启动.cmd', '排错启动.cmd', '环境自检.cmd')
+             'zhs_chapters.py', 'zhs_popup_vision.py',
+             # 建桌面 / 开始菜单快捷方式
+             'make_shortcut.py')
+CMD_FILES = ('启动.cmd', '排错启动.cmd', '环境自检.cmd', '建快捷方式.cmd')
 # assets 里是识别成绩弹窗按钮用的模板图，缺了视觉识别就废了，必须一起发
 ASSET_DIR = 'assets'
 JUNK = ('ai_log.jsonl', 'mastery_state.json', 'result_page.txt',
@@ -38,8 +40,13 @@ README = r"""智慧树助手 · 免安装版
 
 启动
     双击  启动.cmd          （不弹黑框）
+    双击  建快捷方式.cmd    （在桌面和开始菜单建一个「智慧树助手」图标，以后不用进文件夹）
     双击  排错启动.cmd      （起不来时用，会先自检再启动，报错留在窗口里）
     双击  环境自检.cmd      （只检查环境不启动，结果写进 selfcheck.log）
+
+    另一个下载是**单文件 exe**（智慧树助手.exe）：只有一个文件，
+    双击就用，不用解压。第一次启动会花十几秒准备运行环境，
+    之后和这个文件夹版一样快。
 
     runtime\\ 里是内置的 Python，不用另装任何东西。
     Win10/11 自带 WebView2，界面就是用它的。
