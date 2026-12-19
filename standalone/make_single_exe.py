@@ -29,6 +29,10 @@ INCLUDE_FILES = (
     'zhs_desktop.py', 'zhs_web.py', 'zhs_standalone.py', 'zhs_chapters.py',
     'zhs_popup_vision.py', 'webui.html', 'selfcheck.py',
     'config.default.json', '使用说明.txt',
+    # 漏了它日志里会显示"启动 v?"，而且 selfcheck 读不到版本
+    'VERSION',
+    # 建快捷方式（单文件版的 exe 自己可以拖着建，但留着不碍事）
+    'make_shortcut.py',
 )
 
 
@@ -90,6 +94,23 @@ def build_payload(zip_path, version):
 
     size = os.path.getsize(zip_path)
     print(f'  {n} 个文件，原始 {total / 1048576:.1f} MB -> 压缩后 {size / 1048576:.1f} MB')
+
+    # 校验：源码目录里该带的文件，payload 里必须都有。
+    # 之前漏了 VERSION，日志里显示"启动 v?"，线上才发现。
+    import zipfile as _zf
+    with _zf.ZipFile(zip_path) as z:
+        have = set(z.namelist())
+    must = set(INCLUDE_FILES) | {'runtime/pythonw.exe', 'runtime/python.exe',
+                                 'webui.html', 'VERSION'}
+    missing = sorted(x for x in must if x not in have and not x.startswith('runtime/'))
+    if missing:
+        print(f'  [XX] payload 缺文件: {missing}')
+        return False
+    runtime_ok = any(x.startswith('runtime/') for x in have)
+    if not runtime_ok:
+        print('  [XX] payload 里没有 runtime/')
+        return False
+    print('  [OK] 必需文件齐全')
     return True
 
 

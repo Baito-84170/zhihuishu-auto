@@ -109,6 +109,14 @@ ok('webui.html' in ME.INCLUDE_FILES, 'payload 包含 webui.html')
 ok('zhs_chapters.py' in ME.INCLUDE_FILES, 'payload 包含章节模块')
 ok('config.default.json' in ME.INCLUDE_FILES, 'payload 包含出厂配置')
 ok('config.json' not in ME.INCLUDE_FILES, 'payload 不含用户配置')
+# 漏了 VERSION 会让日志显示"启动 v?"，线上才发现 —— 锁住
+ok('VERSION' in ME.INCLUDE_FILES, 'payload 包含 VERSION（否则日志显示 v?）')
+ok('make_shortcut.py' in ME.INCLUDE_FILES, 'payload 包含建快捷方式脚本')
+
+# build_payload 里有自检：必需文件缺一个就失败
+_me_src = open(os.path.join(HERE, 'make_single_exe.py'), encoding='utf-8').read()
+ok('payload 缺文件' in _me_src, 'build_payload 会校验必需文件')
+ok('必需文件齐全' in _me_src, '校验通过时有明确输出')
 
 _exe = os.path.join(HERE, 'dist', '智慧树助手.exe')
 if os.path.exists(_exe):
