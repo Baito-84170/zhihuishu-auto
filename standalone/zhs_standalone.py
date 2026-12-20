@@ -1562,6 +1562,24 @@ def pick_mappable(votes, order, q):
     return None
 
 
+def normalize_bank(raw):
+    """
+    把磁盘上的题库键归一化。
+
+    **@fp 指纹键不能走 norm()** —— norm 会把 '@' 当标点删掉，
+    "题干@fp" 就变成 "题干fp"，和 solve() 里拼的 k+FP_SUFFIX 对不上，
+    指纹永远取不到，等于白存。
+    """
+    out = {}
+    for k, v in (raw or {}).items():
+        sk = str(k)
+        if sk.endswith(FP_SUFFIX):
+            out[norm(sk[:-len(FP_SUFFIX)]) + FP_SUFFIX] = v
+        else:
+            out[norm(sk)] = v
+    return out
+
+
 class Solver:
     def __init__(self, cfg, log=print):
         self.cfg = cfg
@@ -1577,7 +1595,7 @@ class Solver:
             try:
                 with open(path, 'r', encoding='utf-8') as f:
                     raw = json.load(f)
-                self.bank = {norm(k): v for k, v in raw.items()}
+                self.bank = normalize_bank(raw)
             except Exception as e:
                 self.log(f'⚠ 题库载入失败: {e}')
 
@@ -1604,6 +1622,27 @@ class Solver:
         if added:
             self.save_bank()
         return added
+
+    def remember_fingerprint(self, q, ans):
+        """
+        作答成功后记下"这条答案对应哪些选项内容"。
+
+        solve() 命中题库时会比对它：内容变了（选项重排）就放弃题库改问 AI。
+        以前只存字母，遇到智慧树这种"选项随机排列"的站会静默答错。
+        """
+        try:
+            k = q.get('key')
+            if not k or not ans:
+                return False
+            fp = answer_fingerprint(ans, q)
+            if not fp:
+                return False
+            if self.bank.get(k + FP_SUFFIX) == fp:
+                return False
+            self.bank[k + FP_SUFFIX] = fp
+            return True
+        except Exception:
+            return False
 
     def save_bank(self, cfg=None):
         """题库落盘。先写临时文件再替换，避免写一半断电把题库弄坏。"""
@@ -1649,6 +1688,11 @@ class Solver:
 
         bad = []
         for k, v in raw.items():
+            # 指纹条目（"题干@fp": "选项内容"）是另一套语义，单独校验
+            if str(k).endswith(FP_SUFFIX):
+                if not isinstance(v, str) or not v.strip():
+                    bad.append((str(k), v, '指纹值为空或不是字符串'))
+                continue
             reason = ''
             nk = norm(str(k)) if k is not None else ''
             if not nk:
@@ -1708,7 +1752,7 @@ class Solver:
             self.log(f'⚠ 保存失败: {e}')
             return 0
         # 内存里那份也同步一下
-        self.bank = {norm(k): v for k, v in raw.items()}
+        self.bank = normalize_bank(raw)
         return removed
 
     def solve(self, q):
@@ -1718,15 +1762,31 @@ class Solver:
         if cache_key in self.cache:
             return self.cache[cache_key], 'cache'
         # 2. 题库
+        # 注意：题库里存的是**字母**。智慧树明确提示"选择题选项顺序为随机
+        # 排列"，同一道题这次 B 是"对"、下次 B 可能是完全不同的内容 ——
+        # 直接信字母会答错，而且错得毫无痕迹。
+        # 两层校验：
+        #   a) 字母在当前选项里存在（_answer_fits）
+        #   b) 有指纹的话，比对"当时命中的选项内容"（answer_fingerprint）
         if k in self.bank:
-            self.stats['bank'] += 1
-            self.cache[cache_key] = self.bank[k]
-            return self.bank[k], '题库'
+            stored = self.bank[k]
+            fp_saved = self.bank.get(k + FP_SUFFIX, '')
+            fp_now = answer_fingerprint(stored, q) if fp_saved else ''
+            if _answer_fits(stored, q) and (not fp_saved or fp_saved == fp_now):
+                self.stats['bank'] += 1
+                self.cache[cache_key] = stored
+                return stored, '题库'
+            # 对不上 → 不信题库，往下走 AI
+            if fp_saved and fp_now and fp_saved != fp_now:
+                self.log(f'    · 题库答案 {stored!r} 的选项内容变了（顺序重排过），'
+                         f'这条不用，改问 AI')
+            else:
+                self.log(f'    · 题库里的答案 {stored!r} 与当前选项对不上，改问 AI')
         # 3. 模糊
         if len(k) >= 24:
             head = k[:24]
             for bk, bv in self.bank.items():
-                if bk.startswith(head):
+                if bk.startswith(head) and _answer_fits(bv, q):
                     self.stats['bank'] += 1
                     self.cache[cache_key] = bv
                     return bv, '题库(模糊)'
@@ -1864,6 +1924,68 @@ class Solver:
 # ══════════════════════════════════════════════════════════════════
 #  映射答案 → 要点的选项
 # ══════════════════════════════════════════════════════════════════
+# 题库里的"内容指纹"键后缀：{"<题干>": "B", "<题干>@fp": "选项乙的内容"}
+# 用来发现"选项被重排过"——智慧树明说选择题选项顺序随机，
+# 只存字母下次就会指向别的内容。
+FP_SUFFIX = '@fp'
+
+
+def answer_fingerprint(ans, q):
+    """
+    记下"这条答案当时对应哪些选项内容"。
+
+    为什么需要：智慧树明确提示「选择题选项顺序为随机排列」。
+    题库只存字母的话，下次运行时同一个字母可能指向完全不同的事。
+    只校验"字母存在"也挡不住 —— A/B 永远存在，只是内容换了。
+
+    做法：把答案命中的那些选项的**内容**归一化后拼起来，存成指纹。
+    命中题库时比对指纹，对不上就说明选项重排了，这条不能信。
+
+    判断题的答案本身就是"对/错"语义，与字母位置无关，指纹天然稳定 ——
+    但也照样记一份，防御题干被改成别的题。
+    """
+    try:
+        if not ans:
+            return ''
+        hits = targets_for(q, ans)
+        if not hits:
+            return ''
+        return '|'.join(norm(o.get('label') or '') for o in hits)
+    except Exception:
+        return ''
+
+
+def _answer_fits(ans, q):
+    """
+    这条答案在当前这道题上说得通吗？
+
+    用途：题库里存的是字母。智慧树明确提示「选择题选项顺序为随机排列」，
+    所以同一道题下次运行时，同一个字母可能指向完全不同的内容。
+    命中题库但不校验 = 稳定地答错，而且日志里看着像"题库命中"，很难发现。
+
+    判定标准（宽松，只挡明显对不上的）：
+      · 判断题：答案必须能按语义或字母映射到选项
+      · 选择题：答案里的**每个**字母都得在当前选项里真实存在
+    更严格的内容比对在 solve() 里用指纹做，见 answer_fingerprint。
+    """
+    try:
+        if not ans:
+            return False
+        a = str(ans).strip()
+        if not a:
+            return False
+        # 判断题：targets_for 内部会做语义/字母两种解析
+        if q.get('type') == 'judge':
+            return bool(targets_for(q, a))
+        letters = re.sub(r'[^A-Ha-h]', '', a).upper()
+        if not letters:
+            return False
+        have = {o['letter'] for o in (q.get('options') or [])}
+        return all(ch in have for ch in letters)
+    except Exception:
+        return False
+
+
 def targets_for(q, ans):
     a = str(ans).strip()
     if q['type'] == 'judge':
@@ -2149,11 +2271,14 @@ def probe_mode(cfg, log=print):
             off += 1
         for o in q['options']:
             log(f'     {o["letter"]}. {o["label"][:56]}    @({o["cx"]},{o["cy"]})')
-        # 四个选项的 x 本该相同。不一致说明抓到了整行宽的容器节点，
-        # 点击会落到选项文字右边的空白处 —— 点了没反应那种。
+        # 选项的 x 本该基本一致。差得**很多**才说明抓到了整行宽的容器节点
+        # （点击会落到文字右边的空白里）。
+        # 注意别用"必须完全相同"：实测这一版智慧树的选项是
+        # <label><input type=radio> A. 对</label>，圆圈和文字是两个节点，
+        # UIA 读出来的 x 差 1~2px 是舍入噪声，拿它报警会把正常页面判成坏的。
         xs = sorted({o['cx'] for o in q['options']})
-        if len(xs) > 1:
-            log(f'  ⚠ 选项 x 不一致: {xs} —— 点击大概率点空，先别开"开始"')
+        if len(xs) > 1 and (xs[-1] - xs[0]) > 12:
+            log(f'  ⚠ 选项 x 差得太大: {xs} —— 可能抓到整行容器，点之前先人工确认')
 
     if off:
         log(f'ℹ 其中 {off} 道题在视口外（长页面式）。')
@@ -3119,6 +3244,16 @@ def answer_page(reader, clicker, solver, cfg, qs, should_stop=None, log=print,
             if not all_clicked:
                 continue
         answered += 1
+        # 记下"这个答案对应哪些选项内容"。智慧树的选项顺序是随机排列的，
+        # 下次同一个字母可能指向别的内容 —— 有指纹才能发现并改用 AI。
+        try:
+            remember = getattr(solver, 'remember_fingerprint', None)
+            if callable(remember) and remember(q, ans):
+                save = getattr(solver, 'save_bank', None)
+                if callable(save):
+                    save()
+        except Exception:
+            pass
 
     return answered, stopped
 
