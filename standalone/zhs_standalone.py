@@ -3321,9 +3321,24 @@ def answer_page(reader, clicker, solver, cfg, qs, should_stop=None, log=print,
                     if abs(hit[0] - cx) > 1 or abs(hit[1] - cy) > 1:
                         log(f'     ↻ 坐标已变 ({cx},{cy}) → ({hit[0]},{hit[1]})，按新的点')
                     cx, cy = hit
+
+                # 坐标落在屏幕外/任务栏死区 → **先把这道题滚进视口再点**。
+                # 以前直接退回 UIA 激活：能用，但慢且不稳（实测 cy=5490
+                # 那种深在页面下方的题，UIA 兜底经常点不动，整题就白丢）。
                 if in_dead_zone(cy) or not on_screen(cx + offset, cy):
-                    log(f'  ⚠ 选项 {t["letter"]} 的 ({cx + offset},{cy}) 点不到'
-                        f'（{"屏幕外" if not on_screen(cx + offset, cy) else "任务栏死区"}），走 UIA')
+                    why = '屏幕外' if not on_screen(cx + offset, cy) else '任务栏死区'
+                    log(f'     · 选项 {t["letter"]} 的 ({cx + offset},{cy}) 在{why}，先滚进来')
+                    scrolled = scroll_question_into_view(reader, q)
+                    if scrolled:
+                        # 滚动之后坐标变了，重新取一次
+                        fresh = locate_options_now(reader, q) or {}
+                        hit2 = fresh.get(t['letter'])
+                        if hit2:
+                            cx, cy = hit2
+                            log(f'       ↻ 滚动后坐标 ({hit2[0]},{hit2[1]})')
+                    if in_dead_zone(cy) or not on_screen(cx + offset, cy):
+                        log(f'     · 还是点不到，退回 UIA 激活')
+
                 target = {'text': t['label'], 'cx': cx + offset, 'cy': cy}
                 if not click_item(reader, clicker, target, log):
                     log(f'  ⚠ 选项 {t["letter"]}（{t["label"][:14]}）没点上')
