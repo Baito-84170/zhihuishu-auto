@@ -1079,6 +1079,15 @@ def has_captcha(items):
 # 只有字母+标点、没有内容的节点，例如 "A." / "A、" / "B"
 LETTER_ONLY_RE = re.compile(r'^\s*([A-Ha-h])\s*[.、)．:：]?\s*$')
 
+# 页面框架文字：标题栏、面包屑、标签页、页脚、导航。
+# 它们和题目在同一个文档树里，y 坐标可能离题目很近 ——
+# 实测被拼进题干造成「题干变成一串导航文字」，然后按题干定位永远失败，
+# 日志里表现为「✗ 滚不到这道题」。识别题干时必须把它们排除。
+CHROME_TEXT_RE = re.compile(
+    r'(任务作答详情|在线学堂|智慧树|个人\s*[-—]|和另外\s*\d+\s*个页面'
+    r'|Copyright|ICP备|沪公网安|电子营业执照|AI助手|收藏'
+    r'|第[一二三四五六七八九十\d]+章.*(作业|练习|测验)$)')
+
 # 会把整行子节点文本拼成自己名字的"容器"类控件。
 # 它们和逐字节点是重复的，且矩形是整行宽 —— 拿中心点去点会落到右半边空白。
 CONTAINER_CLS = {
@@ -1264,18 +1273,29 @@ def group_questions(items, row_gap=120, stem_max_gap=420):
         if cands:
             # 从最近的一行开始，跳过纯题型/分值行（"1.【单选题】（2分）"），
             # 否则题号会混进题干，污染 AI 提示词和题库 key
-            usable = [it for it in cands if not QTYPE_LINE_RE.match(it['text'].strip())]
+            # 同时排掉页面框架文字（标题/面包屑/标签页/页脚）——
+            # 实测它们被拼进题干后，按题干定位永远失败，
+            # 日志里表现为「✗ 滚不到这道题」。
+            usable = [it for it in cands
+                      if not QTYPE_LINE_RE.match(it['text'].strip())
+                      and not CHROME_TEXT_RE.search(it['text'])]
             if usable:
                 closest = usable[-1]
                 stem = closest['text']
                 idx = usable.index(closest)
-                # 题干常被 UIA 拆成多行：往上拼到足够长
+                # 题干常被 UIA 拆成多行：往上拼，但**最多 2 行**。
+                # 以前只判 y 间距不判行数，一路往上拼到标题栏，
+                # 拼出一串"任务作答详情…第三章问题求解与算法作业…"。
+                joined = 0
                 for j in range(idx - 1, -1, -1):
                     prev = usable[j]
                     if QTYPE_LINE_RE.match(prev['text'].strip()):
                         break
-                    if closest['y'] - prev['y'] < 40 and len(stem) < 40:
+                    if CHROME_TEXT_RE.search(prev['text']):
+                        break
+                    if closest['y'] - prev['y'] < 60 and len(stem) < 40 and joined < 2:
                         stem = prev['text'] + ' ' + stem
+                        joined += 1
                     else:
                         break
 
@@ -2455,39 +2475,105 @@ def find_submit_anywhere(reader, items=None):
     return None
 
 
-def scroll_question_into_view(reader, q, tries=6):
+def scroll_question_into_view(reader, q, tries=8):
     """
     把某道题滚进视口，返回它**最新**的题目数据（拿不到就返回 None）。
 
     长页面式考试（所有题目渲染在同一页、没有「下一题」）必须这样处理：
     UIA 能读到全部题目的坐标，但视口外的坐标在屏幕外，点不到。
     一题一题滚过去，才能保证每次点击都落在真东西上。
+
+    两个坑（都是实测踩出来的）：
+      · 只按"在屏幕上半还是下半"判断方向不够 —— 题目在很上面时（y 是负数），
+        滚一格还在上面；原来只滚 6 次就放弃，最后几题永远做不到。
+        现在按**距离**决定一次滚几格，并且知道"滚到头了"就换方向。
+      · 页面已经到顶/到底时再滚，坐标不会变。要能识别这点，
+        否则会把 8 次机会全浪费在原地打转。
     """
-    for _ in range(max(1, tries)):
+    _w, h = screen_size()
+    last_top = None
+    stuck = 0
+
+    def _vis(y):
+        return on_screen(_w // 2, y) and not in_dead_zone(y)
+
+    for attempt in range(max(1, tries)):
         live = locate_question_now(reader, q)
         if live is None:
             return None
         opts = live.get('options') or []
         if not opts:
             return live
-        _w, h = screen_size()
-
-        def _vis(y):
-            return on_screen(_w // 2, y) and not in_dead_zone(y)
 
         # 判定"这题整块都能点"：题干在视口里，且**所有选项**的 y 都在视口内。
-        # 以前只要求"至少 2 个点可见"，题干刚露头就算过关，结果选项还在
-        # 屏幕外就开始点 —— 那种点击要么落空，要么点到别的题上。
         if _vis(live['top']) and all(_vis(o['cy']) for o in opts):
             return live
 
-        # 判断该往上还是往下滚：题目在屏幕下半区就往下滚
-        down = live['top'] > h * 0.5
-        # 滚轮落点放页面中间，避开右侧答题卡/侧栏
-        anchor = (_w // 2, int(h * 0.55))
-        scroll_page(3, down=down, at=anchor)
+        top = live['top']
+        # 滚到头了？上一轮滚完 top 没变 → 已经在边界，换方向或不滚了
+        if last_top is not None and abs(top - last_top) < 3:
+            stuck += 1
+            if stuck >= 2:
+                # 两轮都没动，说明这条路走到头，再滚也没用
+                break
+        else:
+            stuck = 0
+        last_top = top
+
+        # 按距离决定滚多少：离视口越远滚得越多，但一次别超过 15 格
+        if top < 0:
+            down, dist = False, -top                  # 在上方，往上滚
+        elif top > h - 80:
+            down, dist = True, top - h + 80            # 在下方，往下滚
+        else:
+            # 题干在视口里但选项露不全，轻微往下滚一点点
+            down, dist = True, 1
+        notches = max(1, min(15, dist // 60 + 1))
+
+        anchor = (_w // 2, int(h * 0.55))             # 避开右侧答题卡
+        scroll_page(notches, down=down, at=anchor)
         park_mouse()
-    return locate_question_now(reader, q)
+
+    # 最后一次尝试：可能刚好滚到位了
+    live = locate_question_now(reader, q)
+    if live is not None:
+        opts = live.get('options') or []
+        if _vis(live['top']) and all(_vis(o['cy']) for o in opts):
+            return live
+    return live
+
+
+def locate_question_by_index(reader, known, q):
+    """
+    按"这道题在页面上的位置"重新定位。
+
+    用途：题干被页面框架文字污染（拼进了标题/面包屑）之后，
+    归一的 key 和页面再也对不上，按题干定位永远失败。
+    但题目在页面上的**纵向位置**是稳定的 —— 用它兜底。
+
+    ⚠ 不能靠"在 known 里按 key 找序号"：题干被污染时 known 里的 key
+    同样已经不对了，那条路一样走不通。直接比 top。
+
+    known: 上一次读到的那批题（用来估算位置关系）
+    q:     要定位的那道题
+    """
+    try:
+        items = reader.read()
+    except Exception:
+        return None
+    qs = group_questions(items)
+    if not qs:
+        return None
+
+    # 1) 位置最接近的那道 —— top 是页面绝对坐标，滚不滚都稳定
+    best = min(qs, key=lambda c: abs(c['top'] - q['top']))
+    if abs(best['top'] - q['top']) > 60:
+        return None
+
+    # 2) 选项数量也得对得上，防止认错成隔壁那道
+    if len(best.get('options') or []) != len(q.get('options') or []):
+        return None
+    return best
 
 
 def locate_question_now(reader, q):
@@ -2608,6 +2694,13 @@ def run_scroll_loop(cfg, config_submit=None, should_stop=None, log=print):
             questions_total += 1
 
             live = q if cfg['dry_run'] else scroll_question_into_view(reader, q)
+            if live is None:
+                # 按题干找不到时，退一步按"页面上的第几道题"找。
+                # 题干被页面框架文字污染过一次，key 就对不上了，
+                # 但题号（1. 2. 3.）通常还是准的。
+                live = locate_question_by_index(reader, qs, q)
+                if live is not None:
+                    log(f'  [{idx}] ↻ 按题干没找到，改用题号定位到了')
             if live is None:
                 log(f'  [{idx}] ✗ 滚不到这道题，留到下一遍 | {q["stem"][:40]}')
                 continue
